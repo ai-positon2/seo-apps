@@ -8,7 +8,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
-const { buildChatContext, sanitizeScreenCopy, scoreOnScreen, techPointsByRule, withScorePoints, allowedLinks, compact, MAX_ARRAY_ITEMS } = require('../context');
+const { buildChatContext, sanitizeScreenCopy, scoreOnScreen, techPointsByRule, withScorePoints, withMethodStamp, moduleSummary, allowedLinks, compact, MAX_ARRAY_ITEMS } = require('../context');
 const { buildMessages, buildContextMessage } = require('../prompt');
 
 const access = { project: { id: 'p-1', name: 'Acme', url: 'https://acme.example' } };
@@ -148,6 +148,32 @@ test('the score on screen is named, and a different dashboard figure explained',
   assert.match(scoreOnScreen('seogeo', { overall: 84 }, { score: 75 }), /shows 75: the average over all audited pages, while 84 is the page open here/);
   assert.equal(scoreOnScreen(null, { score: 1 }, null), null);
   assert.equal(scoreOnScreen('hub', { averageHealth: 70 }, { score: 70 }), null);
+});
+
+// AV-3: the named rate, and no false "stored figure that differs".
+test('AI Visibility: the score on screen is the named rate, never the blend', () => {
+  const line = scoreOnScreen('aivisLite', { namedRate: '77%', named: 46, answersMeasured: 60 }, { score: 70 });
+  assert.match(line, /named rate: 77% \(named in 46 of 60 measured answers\)/);
+  assert.match(line, /no 0–100 visibility score/);
+  assert.doesNotMatch(line, /differs|70/);
+});
+
+// CR-4: no capped 0–100 competitor score anywhere in the chat.
+test('Competitor: the market position as printed, and the cards lose their capped score', () => {
+  assert.match(scoreOnScreen('comp', { marketPosition: '906%', strongestCompetitor: { domain: 'footlocker.com' } }, { score: 100 }),
+    /market position of 906% of footlocker\.com's search traffic[\s\S]*no 0–100 competitive score/);
+  assert.doesNotMatch(scoreOnScreen('comp', { marketPosition: 'not measured' }, { score: 30 }), /30/);
+  const comp = moduleSummary({ key: 'competitor', scored: true, score: 100, metric: { display: '906%' } });
+  assert.equal(comp.score, null);
+  assert.equal(comp.scored, false);
+  assert.equal(moduleSummary({ key: 'ai_visibility_lite', scored: true, score: 70 }).score, null);
+  assert.equal(moduleSummary({ key: 'technical', scored: true, score: 64 }).score, 64);
+});
+
+test('Hub and Spoke: the stored run supplies the method stamp the page did not send', () => {
+  assert.deepEqual(withMethodStamp('hub', { clusters: [] }, { run: { payload: { healthVersion: 2 } } }), { clusters: [], methodVersion: 2 });
+  assert.deepEqual(withMethodStamp('hub', { clusters: [] }, null), { clusters: [] });
+  assert.deepEqual(withMethodStamp('tech', { a: 1 }, { run: { payload: { healthVersion: 2 } } }), { a: 1 });
 });
 
 test('Tech Audit fix-list items carry what they cost the health score', () => {

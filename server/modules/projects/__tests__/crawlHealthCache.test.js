@@ -341,6 +341,73 @@ function finishedRun(id, extra = {}) {
     assert.ok(costing && costing.has('rule'));
   });
 
+  // ── TA-1, TA-5, TA-13, TA-14: what the statement reads, and the card ──────
+
+  await test('the statement leaves Cloudflare email links out and counts the HTML pages found', async () => {
+    finishedRun('cdnRun');
+    const realRead = db.boundedRead;
+    let sql = '';
+    db.boundedRead = async (ms, fn) => fn({
+      maybeOne: async (text) => {
+        sql = text;
+        return { html_pages: 4, html_found: 9, refused_pages: 5, error_pages: 0, warning_pages: 0, notice_pages: 0,
+          error_loss: 0, warning_loss: 0, notice_loss: 0, site_rules: [], costing: [] };
+      },
+    });
+    const agg = await overview.crawlHealthAggregates('cdnRun');
+    db.boundedRead = realRead;
+    assert.match(sql, /and not \(coalesce\(f\.data->>'url', ''\) ilike '%\/cdn-cgi\/l\/email-protection%' or coalesce\(f\.data->>'targetUrl', ''\) ilike/);
+    assert.match(sql, /found as \(/);
+    assert.deepEqual([agg.htmlFound, agg.refusedPages], [9, 5]);
+    assert.deepEqual(overview.healthInputs(agg).affected.found, { html: 9, refused: 5 });
+  });
+
+  const day = (d) => `2026-${d}T08:00:00Z`;
+  const finished = { id: 'done', status: 'completed', created_at: day('10-09'), finished_at: day('10-09'), summary: { counts: { error: 1 }, resultCount: 3622 } };
+  const affected = {
+    error: 169, warning: 604, notice: 0, siteRules: [],
+    lossTotals: { error: 169 * 40, warning: 604 * 10, notice: 0 },
+    found: { html: 2000, refused: 624 },
+  };
+
+  await test('TA-5: coverage counts HTML pages, and refused ones apart', async () => {
+    const card = overview.technicalCard([finished], [], 3622, 1376, [], affected, 0);
+    assert.equal(card.coverage, '1,376 of 2,000 HTML pages scored (624 refused)');
+    assert.equal(card.evidenceLine, 'Crawl of 9 Oct · 1,376 of 2,000 HTML pages · 624 refused');
+    assert.equal(card.evidence.htmlPagesFound, 2000);
+    assert.equal(card.evidence.pagesRefused, 624);
+    // Without the found count (older aggregates): just what was scored.
+    const { found, ...rest } = affected;
+    assert.equal(overview.technicalCard([finished], [], 3622, 1376, [], rest, 0).coverage, '1,376 HTML pages scored');
+  });
+
+  await test('TA-13: a re-crawl keeps the last finished score, named as such', async () => {
+    const running = { id: 'live', status: 'running', created_at: new Date().toISOString(), started_at: new Date().toISOString(),
+      heartbeat_at: new Date().toISOString(), progress: { crawled: 2817, discovered: 4000 } };
+    const card = overview.technicalCard([running, finished], [], 3622, 1376, [], affected, 0);
+    const last = overview.technicalCard([finished], [], 3622, 1376, [], affected, 0);
+    assert.equal(card.scored, true);
+    assert.equal(card.score, last.score);
+    assert.equal(card.status, 'running');
+    assert.equal(card.reCrawlInProgress, true);
+    assert.equal(card.runId, 'done', 'the report opens the crawl the score is from');
+    assert.equal(card.inFlightRunId, 'live');
+    assert.match(card.evidenceLine, /^Crawl of 9 Oct · .* · re-crawl in progress \(2,817 pages so far\)$/);
+    // In the composite, as it was before the crawl started.
+    assert.equal(overview.buildComposite([card]).scoredModules, 1);
+  });
+
+  await test('TA-14: a newer stopped crawl that read less does not become the score', async () => {
+    const stopped = { id: 'stopped', status: 'stopped', created_at: day('11-01'), progress: { crawled: 156 } };
+    const complete = { ...finished, progress: { crawled: 3622 } };
+    assert.equal(overview.scoredCrawl([stopped, complete]).id, 'done');
+    assert.equal(overview.scoredCrawl([{ ...stopped, progress: { crawled: 4000 } }, complete]).id, 'stopped');
+    assert.equal(overview.scoredCrawl([stopped]).id, 'stopped', 'with nothing complete, the stopped crawl is all there is');
+    assert.equal(overview.technicalCard([stopped, complete], [], 3622, 1376, [], affected, 0).runId, 'done');
+    // The chip compares the scored crawl with the one before it.
+    const older = { id: 'older', status: 'completed', created_at: day('09-01') };
+    assert.equal(overview.previousTerminalCrawl([stopped, complete, older]).id, 'older');
+  });
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })();

@@ -24,6 +24,7 @@
 
 import { isNum, num, compact, plural, list } from './explainFormat.js';
 import { EXPLAINER_KEYS_BY_SCREEN, MODULE_SCREEN, screenOf } from './explainScreens.js';
+import { isCurrentHubMethod, EARLIER_HUB_METHOD_TEXT, shortDate } from '../home/cardEvidence.js';
 
 export { EXPLAINER_KEYS_BY_SCREEN };
 
@@ -32,10 +33,20 @@ export { EXPLAINER_KEYS_BY_SCREEN };
 const onDashboard = (ctx) => (ctx.modules || []).filter((m) => m.card !== false);
 const hasScore = (m) => Boolean(m.scored) && isNum(m.score);
 
+/**
+ * A share as the headline prints it: one decimal under 10%, whole above. The
+ * sentence and the formula use it too, so the big number reading 0.1% is never
+ * followed by a sentence saying 0% (CR-12).
+ */
+export function sharePct(ratio) {
+  const pct = ratio * 100;
+  return `${pct < 10 ? Math.round(pct * 10) / 10 : Math.round(pct).toLocaleString()}%`;
+}
+
 /** The traffic division behind the competitor score, or null. */
 function trafficFormula(ts) {
   if (!ts || !isNum(ts.ratio) || !isNum(ts.clientTraffic) || !isNum(ts.strongestTraffic)) return null;
-  return `${compact(ts.clientTraffic)} ÷ ${compact(ts.strongestTraffic)} = ${Math.round(ts.ratio * 100).toLocaleString()}%`;
+  return `${compact(ts.clientTraffic)} ÷ ${compact(ts.strongestTraffic)} = ${sharePct(ts.ratio)}`;
 }
 
 function competitorCalc(ctx) {
@@ -60,7 +71,7 @@ export function competitiveScoreSentence(ts) {
   if (!isNum(ts.ratio)) return null;
   if (ts.ratio > 1) return `You’re ahead of ${rival}, the strongest competitor tracked.`;
   if (ts.ratio === 1) return `You’re level with ${rival}, the strongest competitor tracked.`;
-  return `Your search traffic is ${Math.round(ts.ratio * 100)}% of ${rival}’s, the strongest competitor tracked.`;
+  return `Your search traffic is ${sharePct(ts.ratio)} of ${rival}’s, the strongest competitor tracked.`;
 }
 
 const pointsFor = (breakdown, label) => (breakdown || []).find((b) => b.label === label)?.points;
@@ -80,6 +91,35 @@ function techLostCalc(ctx) {
 
 const answersSrc = (n, fallback) => (isNum(n) ? `${num(n)} measured ${plural(n, 'answer')}` : fallback);
 
+// Agent Readiness stored results re-weighted to today's scoring on read, not
+// re-checked (AR-12): the source line says so when the card's basis does.
+const REWEIGHTED = /re-?weight|re-?scor/i;
+function agentSrc(ctx) {
+  const m = ctx.module || null;
+  const day = m?.updatedAt ? shortDate(m.updatedAt) : null;
+  const base = day ? `Agent Readiness scan on ${day}` : 'Agent Readiness scan of the site';
+  return m && (m.rescored === true || REWEIGHTED.test(String(m.scoreBasis || '')))
+    ? `${base}; the stored results were re-weighted to today’s scoring, not re-checked`
+    : base;
+}
+
+// What 80+ does and doesn't mean (AR-11): the emerging standards are worth 10
+// points, so a site can reach 80 with none of them.
+const AGENT_GOOD = '80+ means AI crawlers can reach the site (AI bot rules, robots.txt and sitemap pass) and most of '
+  + 'today’s checks pass. It doesn’t mean the emerging agent standards are in place: they are worth 10 points, so a '
+  + 'site can score 80+ with none of them.';
+
+// The verdict's rules, in the order the server settles them (executive.js).
+const VERDICT_RULES = 'The verdict is settled in order. Blocked: the site refused our checks. '
+  + 'Not enough evidence: fewer than two of the four quality areas (Tech Audit, Hub and Spoke, SEO & GEO, '
+  + 'Agent Readiness) have a score, or every score is more than 60 days old. Action needed: page-level errors '
+  + 'cost the Tech Audit 5 points or more, a blocking problem caps 30% or more of the audited pages, or any '
+  + 'quality area scores under 40. Otherwise the average of the quality scores decides: 80+ In good shape, '
+  + '60–79 Worth attention, below 60 Below where it should be. The sentence names the area and the size of the '
+  + 'problem, says how many of the four areas were measured, and gives the age of scores older than 28 days. '
+  + 'Competitor Research and AI Visibility are context and don’t set it. Every sentence is written from stored '
+  + 'audit results. Nothing is estimated or invented.';
+
 // ── The explainers ──────────────────────────────────────────────────────────
 
 export const EXPLAINERS = {
@@ -88,8 +128,8 @@ export const EXPLAINERS = {
     t: 'Executive summary',
     s: 'The one-paragraph answer: is the site in good shape, which way is it heading, and what should happen first.',
     why: 'It tells you in seconds whether search performance is a risk to the business right now, without reading any of the detail below.',
-    good: 'A green “Healthy” headline, an “Improving” trend and a short list of fixes.',
-    calc: 'The verdict follows the most serious problem found in any audit. Every sentence is written from stored audit results. Nothing is estimated or invented.',
+    good: 'An “In good shape” headline, an “Improving” trend and a short list of fixes.',
+    calc: VERDICT_RULES,
     src: (ctx) => (isNum(ctx.coverage?.covered) && isNum(ctx.coverage?.total) && ctx.coverage.covered > 0
       ? `Stored results from ${ctx.coverage.covered} of ${ctx.coverage.total} audits`
       : 'Stored audit results'),
@@ -100,17 +140,17 @@ export const EXPLAINERS = {
     s: 'Whether the site got better or worse compared with the previous audit.',
     why: 'A score tells you where you are. The direction tells you whether the work you are paying for is paying off.',
     good: '“Improving” on audit after audit.',
-    calc: 'Only pages checked in both audits are compared, so a change in what was checked isn’t mistaken for a change in the site. A first audit says “nothing to compare yet” rather than pretending nothing changed.',
+    calc: 'Counts the issues resolved and newly found since the previous audit, and which audit scores went up or down, from the stored results of both. A change in how an audit is scored can show up here as movement; the cards mark those scores “Not comparable”. A first audit says “nothing to compare yet” rather than pretending nothing changed.',
     src: 'This audit compared with the previous one',
     next: { label: 'Check this again after the next audit runs.' },
   },
   priorities: {
     t: 'Start with these',
-    s: 'The fixes that should move the needle most, across every audit.',
+    s: 'The fixes that should move the needle most.',
     why: 'It points the team’s time where it has the biggest effect instead of spreading it across dozens of small issues.',
     good: 'Few items, each touching only a few pages.',
-    calc: 'Ranked by seriousness first (error, then warning, then notice), then by how many pages each problem reaches. A fix to a shared page template counts once but reaches every page built on it.',
-    src: 'Ranked list of fixes from all audits',
+    calc: 'Drawn from the Tech Audit and Hub and Spoke fix lists, with an audit area that scores below par standing in as one item. Fixes that cost points come first, then by seriousness (error, then warning, then notice), then by how many pages each reaches. A fix to a shared page template counts once but reaches every page built on it.',
+    src: 'Ranked fixes from the Tech Audit and Hub and Spoke',
     next: { label: 'Share the list with your web team.' },
   },
   radar: {
@@ -141,8 +181,11 @@ export const EXPLAINERS = {
       const over = scored
         ? `the ${scored} audited pages${crawled && crawled !== scored ? ` (of ${crawled} crawled)` : ''}`
         : 'the audited pages';
-      return 'Every page starts at 100 and loses 40 points for each kind of error and 10 for each kind of warning. '
-        + `The score is the average across ${over}. Redirects, error pages and pages that refused the crawler are not scored.`;
+      return 'Each scored page (a 2xx HTML page the crawl reached) starts at 100 and loses 40 points for each kind of '
+        + `error and 10 for each kind of warning. Notices cost nothing. The score is the average across ${over}, `
+        + 'minus a site-level charge for problems no scored page carries, taken once: 5 per kind of error and 2 per '
+        + 'kind of warning for site-wide problems and resource files, 2 and 1 for ones found only on redirects or '
+        + 'error pages, 20 points at most. Redirects, error pages and pages that refused the crawler are not scored.';
     },
     src: (ctx) => {
       const pages = num(ctx.module?.evidence?.pagesCrawled);
@@ -155,25 +198,29 @@ export const EXPLAINERS = {
     s: 'How well the site’s content is organised into topics, each with a main “hub” page.',
     why: 'Search engines and AI assistants favour sites that clearly own a topic. Scattered content competes with itself.',
     good: '80+, with every topic led by its own hub page.',
-    calc: 'Each topic cluster is scored out of 100. Points: a hub page 30 (15 if the hub is only suggested), the hub covers the topic’s vocabulary 20, the hub and its spokes link to each other 30, pages close to the homepage 20. Cluster size is not scored. The card shows the average across all clusters.',
+    // The current weights only for an analysis stamped with that method
+    // (HS-02): every older one was scored with the earlier weights.
+    calc: (ctx) => (ctx.module && !isCurrentHubMethod(ctx.module.methodVersion)
+      ? `${EARLIER_HUB_METHOD_TEXT} The card shows the average across all clusters.`
+      : 'Each topic cluster is scored out of 100. Points: a hub page 30 (15 if the hub is only suggested), the hub covers the topic’s vocabulary 20, the hub and its spokes link to each other 30, pages close to the homepage 20. Cluster size is not scored. The card shows the average across all clusters.'),
     src: 'Content map from the site crawl',
     next: { label: 'Open Hub and Spoke to see which topics need a hub.', screen: 'hub' },
   },
   m_competitor: {
     t: 'Competitor Research',
-    s: 'How much search traffic the site wins compared with its strongest competitor.',
-    why: 'It’s the clearest single read on your market share in Google.',
-    good: '100% or more: as much traffic as the leader, or more.',
-    calc: 'Your estimated monthly visits from Google as a percentage of the strongest tracked competitor’s. Over 100% means you get more than every competitor tracked. The rank is your place by traffic among all the sites tracked, you included.',
+    s: 'The site’s search traffic as a share of its strongest tracked competitor’s. Context, not a grade.',
+    why: 'It shows where you stand in Google against the sites you compete with. It mostly reflects company size, so it isn’t scored or added to any total.',
+    good: 'There is no pass mark: a local business next to a national chain will read low. Watch whether the share grows.',
+    calc: 'Your estimated monthly visits from Google as a percentage of the strongest tracked competitor’s, uncapped: over 100% means you get more than every competitor tracked. The rank is your place by traffic among all the sites tracked, you included.',
     src: 'Semrush estimates',
-    next: { label: 'Open Competitor Research to see where the gap is.', screen: 'comp' },
+    next: { label: 'Open Competitor Research to compare traffic, keywords and authority.', screen: 'comp' },
   },
   m_seogeo: {
     t: 'SEO & GEO',
     s: 'How well your key pages are built to rank on Google and to be quoted by AI assistants.',
     why: 'These are the pages that turn visitors into customers, so small gains here show up directly in leads.',
-    good: '75 or above on every important service page.',
-    calc: 'Each page’s checks are grouped into 9 weighted areas: 6 for search engines (SEO) and 3 for AI answer engines (GEO). The page score blends the two sides, and the card’s small SEO and GEO bars show each side. A serious blocking problem caps a page’s score until it’s fixed. The card shows the average of the pages audited.',
+    good: '80 or above on every important service page.',
+    calc: 'Each page’s checks are grouped into 9 weighted areas: 6 for search engines (SEO) and 3 for AI answer engines (GEO). The page score blends the two sides, and the card’s small SEO and GEO bars show each side. A serious blocking problem caps a page’s score until it’s fixed, and a rule-based check can hold the GEO side down without holding the overall score. The card shows the average of the pages audited; a score from project setup covers the homepage only.',
     src: 'Page audits',
     next: { label: 'Open SEO & GEO to see the page-by-page verdicts.', screen: 'seogeo' },
   },
@@ -182,8 +229,8 @@ export const EXPLAINERS = {
     s: 'How often AI assistants such as ChatGPT name the brand when people ask about its services.',
     why: 'More buyers ask an AI assistant before they search. If the brand isn’t named, it isn’t considered.',
     good: 'Named in most answers, and ahead of competitors.',
-    calc: 'The share of measured answers that name the brand when ChatGPT, Claude and Gemini are asked this project’s prompts through their APIs, with web search on. Prompts that failed to capture are left out, not counted as misses. The report’s headline ring shows the same figure, with its likely range.',
-    src: 'Latest AI Visibility run',
+    calc: 'The share of measured answers that name the brand when ChatGPT, Claude and Gemini are asked this project’s prompts through their APIs, with web search on. The answers are pooled from up to 6 recent runs in the last 30 days, not only the latest. Prompts that failed to capture are left out, not counted as misses. The report’s headline ring shows the same figure, with its likely range.',
+    src: 'Up to 6 recent AI Visibility runs',
     next: (ctx) => (ctx.module?.key === 'ai_visibility'
       ? { label: 'Open AI Visibility to see which questions you’re missing.', screen: 'aivis' }
       : { label: 'Open AI Visibility to see which prompts you’re missing.', screen: 'aivisLite' }),
@@ -192,23 +239,24 @@ export const EXPLAINERS = {
     t: 'Agent Readiness',
     s: 'Whether AI agents, assistants that browse and book on a customer’s behalf, can find and use the site.',
     why: 'Agents are a new route to customers. A site they can’t read is left off their shortlist.',
-    good: '80+ means the site is ready for the agent protocols now emerging. Most sites score lower today, because few have adopted them yet.',
-    calc: 'Up to 23 checks: 13 on the site and 10 on the audited page. Core access (AI bot rules, robots.txt, sitemap) is worth 70 of the 100 points, the other checks you can do today 20, and emerging standards (MCP, agent skills, WebMCP, API catalogs, markdown) 10. Inside each tier a check earns points by importance when it passes. The card shows the average of the pages audited.',
-    src: 'Live scan of the site',
+    good: AGENT_GOOD,
+    calc: 'A project’s audit runs 13 checks on the site and 2 or 3 on the audited page, 15 or 16 in all. Core access (AI bot rules, robots.txt, sitemap) is worth 70 of the 100 points, the other checks you can do today 20, and emerging standards (MCP, agent skills, WebMCP, API catalogs, markdown) 10. Inside each tier a check earns points by importance when it passes. The card shows the average of the pages audited.',
+    src: agentSrc,
     next: { label: 'Open Agent Readiness to see which checks failed.', screen: 'agent' },
   },
 
   // ── Tech Audit ──
   t_health: {
     t: 'Site health',
-    s: 'The technical health of every page the crawl reached, out of 100.',
+    s: 'The technical health of the 2xx HTML pages the crawl reached, out of 100.',
     why: 'Technical faults stop good pages from being found. This is the floor everything else is built on.',
     good: '80 or above, with no errors on pages that bring in customers.',
     calc: (ctx) => {
       const pages = num(ctx.htmlCount);
-      return 'Each page starts at 100 and loses 40 points for each kind of error and 10 for each kind of warning. '
+      return 'Each page that returned a 2xx HTML page starts at 100 and loses 40 points for each kind of error and 10 for each kind of warning. '
         + 'Notices are listed but cost nothing. '
-        + `The score is the average across the ${pages ? `${pages} ` : ''}audited pages. `
+        + `The score is the average across the ${pages ? `${pages} ` : ''}audited pages, minus a site-level charge for problems no scored page carries: `
+        + 'taken once, at 5 per kind of error and 2 per kind of warning for site-wide problems and resource files, 2 and 1 for ones found only on redirects or error pages, 20 points at most. '
         + 'Redirects, error pages, other sites and pages that refused the crawler aren’t scored.';
     },
     src: 'Site crawl',
@@ -252,7 +300,7 @@ export const EXPLAINERS = {
     s: 'The most important technical fixes, with what to do about each.',
     why: 'It turns the audit into a short work order your developers can start on today.',
     good: 'An empty list.',
-    calc: 'Ranked by seriousness first, then by how many pages each problem touches. These are the top rows of the full issue list.',
+    calc: 'Ranked by the points each fix would win back, most first. These are the top rows of the full issue list.',
     src: 'Site crawl',
     next: { label: 'Send these to your developers.' },
   },
@@ -287,7 +335,7 @@ export const EXPLAINERS = {
     t: 'SEO score',
     s: 'Can search engines like Google find, index and rank this page?',
     why: 'This is the half of the score that decides where the page ranks in ordinary search results.',
-    good: '75 or above.',
+    good: '80 or above.',
     calc: 'The six SEO areas (title and meta, content and structure, indexability, technical and performance, links and media, keyword targeting), weighted into one number.',
     src: 'Page audit',
     next: { label: 'Open the weakest SEO area below. It’s where points are easiest to win back.' },
@@ -296,8 +344,8 @@ export const EXPLAINERS = {
     t: 'GEO score',
     s: 'Can AI answer engines read, trust and cite this page?',
     why: 'More buyers ask an AI assistant before they search. This half decides whether the page gets quoted.',
-    good: '75 or above.',
-    calc: 'The three GEO areas (schema, GEO signals, E-E-A-T), weighted into one number. If the engines report a gap, the GEO score is held until it is fixed.',
+    good: '80 or above.',
+    calc: 'The three GEO areas (schema, GEO signals, E-E-A-T), weighted into one number. If a rule-based check on the page finds a gap (such as low answerability), the GEO score is held until it is fixed. The engine reads below are a separate AI analysis and don’t set the hold.',
     src: 'Page audit',
     next: { label: 'Fix any engine marked Not ready first, then the weakest GEO area.' },
   },
@@ -344,16 +392,16 @@ export const EXPLAINERS = {
     t: 'Agent readiness score',
     s: 'How ready the site is for AI agents: assistants that browse, compare and book on a customer’s behalf.',
     why: 'Agents are an emerging route to customers. If they can’t read or reach the site, it isn’t on their shortlist.',
-    good: '80+ means the site is ready for the agent protocols now emerging. Most sites score lower today, because few have adopted them yet.',
+    good: AGENT_GOOD,
     calc: (ctx) => {
       const tail = 'Core access (AI bot rules, robots.txt, sitemap) is worth 70 of the 100 points, the other checks you can do today (Link headers, page checks) 20, and emerging standards (MCP, agent skills, WebMCP, API catalogs, markdown) 10, since few sites can act on those yet. Inside each tier the score is the points earned out of the points possible. The level, from Not started up to Agent native, says how future-ready the site is for AI agents.';
       const cats = (ctx.cats || []).filter(Boolean);
       if (isNum(ctx.checkCount) && ctx.checkCount > 0 && cats.length) {
         return `${ctx.checkCount} automatic checks across ${cats.length} categories (${list(cats)}), each worth points by business impact. ${tail}`;
       }
-      return `13 site checks on every scan, plus 10 checks on the audited page, each worth points by business impact. ${tail}`;
+      return `13 site checks on every scan, plus the checks on the audited page (2 or 3 on a project’s audit, up to 10 on a full audit from this page), each worth points by business impact. ${tail}`;
     },
-    src: 'Live scan of the site',
+    src: 'Agent Readiness scan of the site',
     next: { label: 'Start with the failing checks that carry the most points.' },
   },
   a_sub: {
@@ -367,7 +415,7 @@ export const EXPLAINERS = {
         + (cats.length ? ` Categories in this scan: ${list(cats)}.` : '')
         + ' Bars use the same bands as every score: 80+ green, 60–79 amber, below 60 red.';
     },
-    src: 'Live scan of the site',
+    src: 'Agent Readiness scan of the site',
     next: { label: 'Start with the lowest bar.' },
   },
   a_brief: {
@@ -375,7 +423,7 @@ export const EXPLAINERS = {
     s: 'What the result means for the business: the biggest risk, the near-term opportunity and how you compare.',
     why: 'It’s written to be forwarded to leadership as is.',
     good: 'A small risk and a concrete opportunity.',
-    calc: 'Written by AI from the check results. It doesn’t add anything that wasn’t measured.',
+    calc: 'Written by AI from the check results when the audit ran, and not rewritten afterwards. A summary written from checks scored by older rules, or from a page the site refused, is held back until the next audit rewrites it.',
     src: 'AI summary of this scan',
     next: { label: 'Forward this to whoever owns the website roadmap.' },
   },
@@ -385,7 +433,7 @@ export const EXPLAINERS = {
     why: 'Hand this list to your web team. Each line is a concrete task.',
     good: 'Every check passing.',
     calc: 'Each check passes or fails. Advisory flags are worth knowing but aren’t scored as a pass or a fail.',
-    src: 'Live scan of the site',
+    src: 'Agent Readiness scan of the site',
     next: { label: 'Start with the failed checks.' },
   },
 
@@ -719,7 +767,7 @@ export const LEGEND_BY_SCREEN = {
     { term: 'Profile chart', line: 'The scores use different methods. Compare the numbers, not the shape.', ex: null },
   ],
   tech: [
-    { term: 'Site health', line: 'Each page starts at 100 and loses points for each kind of problem. The score is the average page.', ex: '100 − 40 per error − 10 per warning − 2 per notice' },
+    { term: 'Site health', line: 'Each page starts at 100 and loses points for each kind of error or warning; notices cost nothing. The score is the average page, minus a site-level charge of at most 20.', ex: '100 − 40 per kind of error − 10 per kind of warning' },
     {
       term: 'Points lost',
       line: 'What each kind of problem cost, averaged across all pages.',

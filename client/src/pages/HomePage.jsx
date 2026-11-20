@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
-import { projectsApi, relativeTime, countryLabel, isModuleInFlight } from '../lib/projectsApi';
+import { projectsApi, countryLabel, isModuleInFlight } from '../lib/projectsApi';
 import { useActiveProjectId, useProjectsChanged, withProjectParam } from '../lib/activeProject';
 import { cs } from '../lib/crawlScopeApi';
 import { createdBanner } from '../lib/projectCreated';
@@ -17,6 +17,7 @@ import ExecutiveSummary from '../components/home/ExecutiveSummary';
 import ProjectSetupCard from '../components/home/ProjectSetupCard';
 import HomeSkeleton, { HomeCardsSkeleton } from '../components/home/HomeSkeleton';
 import { overviewCache } from '../components/home/overviewCache';
+import { scoresFromLabel } from '../components/home/cardEvidence';
 import AnalysisProgress from '../components/home/AnalysisProgress';
 import { takePrefetch } from '../lib/homePrefetch';
 import { HIDE } from '../components/minimal/hide';
@@ -663,7 +664,11 @@ export default function HomePage() {
   // stats print (components/home/overviewExplainCtx.js).
   const explainCtx = overviewExplainCtx({ composite, modules, insights: insights.data });
 
-  const lastRunAt = modules.map((m) => m.updatedAt).filter(Boolean).sort().reverse()[0] || null;
+  // The oldest date among the scores on screen, not the newest date of any run
+  // (OV-10, OV-16): a failed or running run made weeks-old scores read "today".
+  // Failed and running runs and the hidden scraped module are left out.
+  const scoresFrom = scoresFromLabel(modules);
+  const anyRun = modules.some((m) => m.card !== false && m.updatedAt);
 
   return (
     <div
@@ -957,8 +962,8 @@ export default function HomePage() {
             overview.loading ? 'Loading…'
             : overview.refreshing ? 'Updating…'
             : overview.refreshError ? 'Could not refresh — showing the last numbers read'
-            : lastRunAt ? `Latest evidence ${relativeTime(lastRunAt)}`
-            : 'No module has produced evidence for this project yet'
+            : scoresFrom || (anyRun ? 'No module has a finished score yet'
+              : 'No module has produced evidence for this project yet')
           }
         />
 

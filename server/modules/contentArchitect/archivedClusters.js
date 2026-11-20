@@ -159,6 +159,10 @@ function excludeArchived(analysis, rawEntries) {
     pages: (analysis.pages || []).filter((p) => !archivedPageIds.has(p.id)),
     cannibalization: (analysis.cannibalization || []).filter((g) => !byCluster.has(g.clusterId)),
     archivedClusters: archived,
+    // The mean cluster health WITH the archived topics, so the report can say
+    // "74 (69 including 3 archived topics)" rather than lift the score
+    // silently (HS-11). The analysis read without archives has none.
+    meanHealthWithArchived: meanHealth(analysis.clusters),
   };
   return { analysis: filtered, archived };
 }

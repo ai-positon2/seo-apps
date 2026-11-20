@@ -122,7 +122,8 @@ test('a single-page run is re-scored from the report on the run row', async (t) 
   const run = { id: 'r5', module_key: 'agent_readiness', score: 25, score_basis: V2, band: 'Level 0 — Not started' };
   const [out] = await rescoreAgentRuns([run]);
   assert.equal(out.score, 70);
-  assert.equal(out.score_basis, agentScore.SCORE_BASIS);
+  // The weights are today's; the checks are not (AR-8).
+  assert.equal(out.score_basis, agentScore.RESCORED_BASIS);
 });
 
 test('a run stored under the v4 (90/10) basis is re-scored too', async (t) => {
@@ -134,7 +135,7 @@ test('a run stored under the v4 (90/10) basis is re-scored too', async (t) => {
   const run = { id: 'r7', module_key: 'agent_readiness', score: 73, score_basis: V4 };
   const [out] = await rescoreAgentRuns([run]);
   assert.equal(out.score, 70);
-  assert.equal(out.score_basis, agentScore.SCORE_BASIS);
+  assert.equal(out.score_basis, agentScore.RESCORED_BASIS);
 });
 
 test('a failed read shows the rows as stored', async (t) => {
@@ -152,13 +153,15 @@ test('the per-page list re-scores each Agent Readiness page from its projected c
       assert.deepEqual(params, [['p1']], 'only the scored Agent Readiness pages are read again');
       return [{ id: 'p1', storedChecks: { checks: checksPassing(['robots', 'sitemap', 'aibots']) } }];
     }
+    // The SEO & GEO page is read again by its own re-score (no stored facts here).
+    if (/"storedFacts"/.test(sql)) return [];
     return [
       { id: 'p1', module_key: 'agent_readiness', score: 25, band: 'Level 0 — Not started' },
       { id: 'p2', module_key: 'seo_geo', score: 70, band: 'Good' },
     ];
   });
   const pages = await moduleEvidence.pageRunsForRun('r1');
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.equal(pages[0].score, 70);
   assert.equal(pages[0].band, agentScore.levelFromScore(70));
   assert.equal(pages[1].score, 70);
@@ -182,4 +185,110 @@ test('both run scores paths store the v5 basis', () => {
   assert.equal(streaming.SCORE_BASIS.agent_readiness, agentScore.SCORE_BASIS);
   assert.ok(agentScore.SCORE_BASIS.includes(agentScore.SCORE_BASIS_MARK));
   assert.equal(agentScore.SCORE_BASIS_MARK, 'agent readiness audit v5');
+});
+
+// ── Stored data the old rules scored (AR-1, AR-3, AR-7, AR-8) ───────────────
+
+const OLD_AIBOTS = agentScore.OLD_AIBOTS_FAIL;
+// robots and sitemap pass, AI bot rules failed by the retired rule.
+const oldAibotsChecks = () => checksPassing(['robots', 'sitemap'])
+  .map((c) => (c.id === 'aibots' ? { ...c, tech: OLD_AIBOTS } : c));
+// 8x8 / Affordable Dentures: robots.txt answered 429, the on-page checks
+// "passed" on the refusal page.
+const refusedChecks = (what = '429') => checksPassing(['linkheaders'])
+  .map((c) => (c.id === 'robots' ? { ...c, tech: `robots.txt returned ${what}` } : c));
+
+test('AR-1: an old-rule AI bot fail is left out of a page\'s score, not counted as a fail', () => {
+  // Counted as a fail: core 14 of 25 → 39. Left out: 14 of 14 → 70.
+  assert.deepEqual(agentPageScore(54, { checks: oldAibotsChecks() }), { score: 70, rescored: true });
+  // A v5 report never carries the old text; it is scored as stored.
+  const current = agentPageScore(54, { checks: checksPassing(['robots', 'sitemap']), current: true });
+  assert.equal(current.score, 39);
+});
+
+test('AR-1/AR-7: a stored report marks the old AI bot fail "not re-checked" and the quick wins leave it out', () => {
+  const stored = { site: { url: 'nike.com', score: 54, level: 'Level 1 — Early steps', quickWinScore: 91 }, cats: [], checks: oldAibotsChecks(), onPageChecks: [] };
+  const out = agentScore.rescoreStoredReport(stored);
+  const aibots = out.checks.find((c) => c.id === 'aibots');
+  assert.equal(aibots.status, 'info');
+  assert.equal(aibots.olderRule, true);
+  assert.deepEqual(out.olderRules, ['aibots']);
+  assert.equal(out.site.score, 70);
+  // linkheaders (now: 20) and contentsignals (future: 10 × 9 ÷ 69 = 1.3);
+  // the retired AI bot rule is not a 31-point "quick win".
+  assert.equal(out.site.quickWinScore, 91);
+  assert.equal(out.site.quickWinCount, 2);
+  assert.equal(agentScore.rescoreStoredReport(out), out, 'a re-scored report is not re-scored again');
+});
+
+test('AR-3: a page whose robots.txt was refused is not scored, and a run of them is blocked', async (t) => {
+  for (const what of ['401', '403', '429', 'no response']) {
+    assert.deepEqual(agentPageScore(11, { checks: refusedChecks(what) }), { score: null, rescored: true, blocked: true }, what);
+  }
+  // A 404 robots.txt is no refusal.
+  assert.equal(agentPageScore(11, { checks: refusedChecks('404') }).blocked, undefined);
+  // Under v5 a refused robots.txt with a readable page is scored (the page decides).
+  assert.equal(agentPageScore(11, { checks: refusedChecks('429'), current: true }).blocked, undefined);
+
+  withDb(t, (sql) => (/from project_module_page_runs/.test(sql)
+    ? [{ run_id: 'r8', id: 'p1', status: 'completed', score: 12, storedChecks: { checks: refusedChecks('429') } }]
+    : []));
+  const run = {
+    id: 'r8', module_key: 'agent_readiness', status: 'completed', score: 11, score_basis: V2, band: 'Homepage audited',
+    counts: { error: 9, warning: 0, notice: 3, info: 0 }, findings: [{ ruleId: 'agent-robots' }],
+  };
+  const [out] = await rescoreAgentRuns([run]);
+  assert.equal(out.score, null);
+  assert.equal(out.blocked, true);
+  assert.equal(out.band, 'Blocked — not measured');
+  assert.equal(out.score_basis, null);
+  assert.deepEqual(out.findings, []);
+});
+
+test('AR-3: one refused page leaves the mean and the coverage line counts it out', async (t) => {
+  withDb(t, () => [
+    ...['p1', 'p2', 'p3', 'p4'].map((id) => ({ run_id: 'r9', id, status: 'completed', score: 44, storedChecks: { checks: oldAibotsChecks() } })),
+    { run_id: 'r9', id: 'p5', status: 'completed', score: 0, storedChecks: { checks: refusedChecks('429') } },
+  ]);
+  const run = {
+    id: 'r9', module_key: 'agent_readiness', status: 'completed', score: 36, band: '5 pages audited',
+    score_basis: `Mean of 5 page score(s) from ${V2}`,
+    payload: { pages: ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => ({ pageRunId: id, score: 44, band: 'Level 1 — Early steps' })) },
+  };
+  const [out] = await rescoreAgentRuns([run]);
+  assert.equal(out.score, 70, 'the refused page (0) no longer pulls the mean down');
+  assert.equal(out.band, '4 of 5 pages scored');
+  assert.match(out.score_basis, /^Mean of 4 page score\(s\) from the agent readiness audit v5 weights/);
+  assert.match(out.score_basis, /1 page not scored/);
+  assert.equal(out.payload.pages[4].score, null);
+  assert.equal(out.payload.pages[4].band, 'Blocked — not measured');
+});
+
+test('AR-3: a stored page report whose robots.txt was refused reads blocked, with no brief or quick wins', () => {
+  const payload = {
+    native: {
+      site: { url: '8x8.com', score: 11, level: 'Level 0 — Not started', quickWinScore: 68 },
+      cats: [{ id: 'x', score: 10 }],
+      checks: refusedChecks('429'),
+      onPageChecks: [{ id: 'js_rendering', status: 'pass', maxScore: 8, score: 8 }],
+      cmoBrief: { headline: 'completely locked out of AI-driven discovery' },
+    },
+    site: { url: '8x8.com', score: 11 },
+    cats: [{ id: 'x', score: 10 }],
+  };
+  const out = rescoreAgentPageRow({ id: 'p1', module_key: 'agent_readiness', score: 11, band: 'Level 0 — Not started', payload });
+  assert.equal(out.score, null);
+  assert.equal(out.band, 'Blocked — not measured');
+  assert.match(out.payload.native.blocked, /robots\.txt \(HTTP 429\)/);
+  assert.equal(out.payload.native.site.score, null);
+  assert.equal(out.payload.native.site.quickWinScore, null);
+  assert.equal(out.payload.native.cmoBrief, null);
+  assert.equal(out.payload.blocked, out.payload.native.blocked);
+});
+
+test('AR-8: the basis of a re-scored run says the checks were re-weighted, not re-run', () => {
+  assert.ok(agentScore.RESCORED_BASIS.includes(agentScore.SCORE_BASIS_MARK), 'never re-scored twice');
+  assert.match(agentScore.RESCORED_BASIS, /re-applied to the checks stored with this run/);
+  assert.match(agentScore.RESCORED_BASIS, /were not re-run/);
+  assert.doesNotMatch(agentScore.RESCORED_BASIS, /allow-all robots counts/);
 });

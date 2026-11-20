@@ -21,6 +21,9 @@ const { SEVERITY_TABLE_JSON, currentSeverity } = require('../crawlScope/currentS
 const moduleEvidence = require('./moduleEvidence');
 const store = require('./store');
 const hiddenChecks = require('./hiddenChecks');
+// Cloudflare email-protection addresses: stored findings about them are left
+// out of every read (crawlScope/cdnPaths.js).
+const { CDN_MANAGED_FINDING_SQL, isCdnManagedFinding } = require('../crawlScope/cdnPaths');
 
 // The six modules the audit profile covers (PRD §11.1 families + the design's
 // six-axis profile). `evidenceSource` documents where a real reading will come
@@ -336,7 +339,9 @@ async function findingInstancesForRun(runId, opts = {}) {
       throw new Error(`[projects.overview.findingInstancesForRun] ${error.message}`);
     }),
   ]);
-  return hiddenChecks.excludeHidden(rows, hidden);
+  // Nor findings about Cloudflare email-protection addresses (cdnPaths.js, TA-1).
+  const kept = rows.some(isCdnManagedFinding) ? rows.filter((f) => !isCdnManagedFinding(f)) : rows;
+  return hiddenChecks.excludeHidden(kept, hidden);
 }
 
 /** findingInstancesForRun, hidden checks included. */
@@ -434,6 +439,127 @@ async function allFindingInstancesForRun(runId, { cache = true } = {}) {
 }
 
 /**
+ * One row per rule for a run, totalled where the data lives: what the fix list
+ * is built from (insights/findingIndex.js crawlAdapter).
+ *
+ * The list used to be built from findingInstancesForRun, which stops at 50,000
+ * instances, so on a large crawl whole rules vanished: Eventgroove's fix list
+ * read "5 audited pages" beside a card counting 3,759, because the 3,658-page
+ * broken-links rule sat past the cap. Every rule is here with its true counts:
+ *
+ *   instances     occurrences
+ *   urls          distinct URLs it was found on (any kind)
+ *   scoredPages   distinct SCORED pages it is on (page/template scope, not
+ *                 dismissed) — the same filter as the score (computeCrawlHealth)
+ *   refusedUrls   distinct URLs that refused our crawler (crawlRefused)
+ *   siteScoped    whether any instance is site-scoped rather than on a page
+ *   scoredSample  up to `sample` of those scored pages, and otherSample up to
+ *                 `sample` of the rest, for a reader to open
+ *
+ * plus the rule's catalog text from its first instance (INSTANCE_KEYS) and the
+ * severity stored on it (`severity`; callers regrade with currentSeverity).
+ * Hidden checks are left out, read fresh after the cache as in
+ * findingInstancesForRun. An empty array for a run stored before 0023 (no
+ * instance rows): the caller falls back to findingInstancesForRun.
+ *
+ * A finished run's totals are kept while its fingerprint (crawlRunFingerprint:
+ * instances, reviews, hidden checks) is unchanged, and concurrent callers share
+ * one statement, as the crawl-health aggregates do: it reads the same rows.
+ */
+const ruleTotalsCache = new Map();   // runId -> { key, at, promise }
+
+async function findingRuleTotalsForRun(runId, { sample = 500, cache = true } = {}) {
+  const id = String(runId);
+  let rows = null;
+  const fingerprint = cache ? await crawlRunFingerprint(id).catch(() => null) : null;
+  if (fingerprint?.terminal) {
+    let entry = ruleTotalsCache.get(id);
+    if (!entry || entry.key !== fingerprint.key) {
+      entry = { key: fingerprint.key, at: Date.now(), promise: null };
+      const mine = entry;
+      entry.promise = computeRuleTotals(id, sample).catch((error) => {
+        if (ruleTotalsCache.get(id) === mine) ruleTotalsCache.delete(id);
+        throw error;
+      });
+      if (!ruleTotalsCache.has(id) && ruleTotalsCache.size >= CRAWL_HEALTH_MAX_RUNS) {
+        const oldest = [...ruleTotalsCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+        if (oldest) ruleTotalsCache.delete(oldest[0]);
+      }
+      ruleTotalsCache.set(id, entry);
+    }
+    entry.at = Date.now();
+    rows = await entry.promise;
+  } else {
+    rows = await computeRuleTotals(id, sample);
+  }
+  const hidden = await hiddenChecks.hiddenRulesForRun(id).catch((error) => {
+    throw new Error(`[projects.overview.findingRuleTotalsForRun] ${error.message}`);
+  });
+  return hiddenChecks.excludeHidden(rows, hidden);
+}
+
+/** findingRuleTotalsForRun's statement, uncached. */
+async function computeRuleTotals(runId, sample) {
+  let rows;
+  try {
+    rows = await db.boundedRead(CRAWL_HEALTH_STATEMENT_MS, (t) => t.rows(
+        `with ${SCORED_PAGES_CTE},
+         scored_urls as materialized (
+           select distinct url from scored
+         ),
+         inst as materialized (
+           select f.id,
+                  coalesce(f.data->>'ruleId', '?') as rule,
+                  f.data->>'url' as url,
+                  coalesce(f.data->>'scope', 'page') = any($2) as page_scoped,
+                  coalesce(f.data->>'scope', 'page') = any($2)
+                    and coalesce(v.review_status, '') <> all($3) as counted,
+                  coalesce(f.data->>'crawlRefused', 'false') = 'true' as refused
+             from crawl_run_finding_instances f
+             left join crawl_finding_reviews v
+               on v.run_id = f.run_id and v.finding_id = f.finding_id
+            where f.run_id = $1
+              -- Not a Cloudflare email link (cdnPaths.js, TA-1).
+              and not ${CDN_MANAGED_FINDING_SQL('f.data')}
+         ),
+         per_rule as (
+           select i.rule,
+                  min(i.id) as first_id,
+                  count(*)::int as instances,
+                  count(distinct i.url)::int as urls,
+                  (count(distinct i.url) filter (where i.counted and s.url is not null))::int as scored_pages,
+                  (count(distinct i.url) filter (where i.refused))::int as refused_urls,
+                  bool_or(not i.page_scoped) as site_scoped,
+                  (array_agg(distinct i.url) filter (where i.counted and s.url is not null))[1:$4] as scored_sample,
+                  (array_agg(distinct i.url) filter (where i.url is not null and not (i.counted and s.url is not null)))[1:$4] as other_sample
+             from inst i
+             left join scored_urls s on s.url = i.url
+            group by i.rule
+         )
+         select p.rule, p.instances, p.urls, p.scored_pages, p.refused_urls, p.site_scoped,
+                p.scored_sample, p.other_sample, ${INSTANCE_SELECT}
+           from per_rule p
+           join crawl_run_finding_instances f on f.id = p.first_id
+          order by p.rule`,
+        [runId, [...PAGE_LEVEL_SCOPES], DISMISSED_REVIEW_STATUSES, sample],
+    ));
+  } catch (error) {
+    throw new Error(`[projects.overview.findingRuleTotalsForRun] ${error.message}`);
+  }
+  return (rows || []).map((r) => ({
+    ...r,
+    ruleId: r.rule,
+    instances: Number(r.instances) || 0,
+    urls: Number(r.urls) || 0,
+    scoredPages: Number(r.scored_pages) || 0,
+    refusedUrls: Number(r.refused_urls) || 0,
+    siteScoped: r.site_scoped === true,
+    scoredSample: Array.isArray(r.scored_sample) ? r.scored_sample : [],
+    otherSample: Array.isArray(r.other_sample) ? r.other_sample : [],
+  }));
+}
+
+/**
  * Per-rule findings for one run — the rollup crawl_run_findings already holds —
  * without the project's hidden checks (hiddenChecks.js).
  *
@@ -520,7 +646,20 @@ function affectedFrom(agg) {
       warning: Number(row?.warning_loss) || 0,
       notice: Number(row?.notice_loss) || 0,
     },
+    ...(pagesFoundFrom(agg) ? { found: pagesFoundFrom(agg) } : {}),
   };
+}
+
+/**
+ * The HTML pages the crawl found inside its budget, and how many of them
+ * refused our crawler: what "X of Y HTML pages scored" divides by (TA-5).
+ * Images, fonts, CSS/JS, PDFs, redirects and probes past the budget are not
+ * pages, so Centered Health's "10 of 83 crawled pages" is "10 of 10". Null
+ * when the aggregates predate the count.
+ */
+function pagesFoundFrom(agg) {
+  if (!agg || !Number.isFinite(Number(agg.htmlFound)) || agg.htmlFound === null) return null;
+  return { html: Number(agg.htmlFound) || 0, refused: Number(agg.refusedPages) || 0 };
 }
 
 // ── The crawl-health aggregates, read once per finished crawl ───────────────
@@ -631,6 +770,24 @@ async function computeCrawlHealth(runId, hasInstances, hidden = []) {
        scored_urls as materialized (
          select distinct url from scored
        ),
+       -- What "X of Y HTML pages scored (Z refused)" divides by (TA-5): the
+       -- internal HTML pages inside the budget, refusals included, and not
+       -- redirects, JavaScript redirects or probes past the budget. Files are
+       -- not pages.
+       found as (
+         select coalesce(d."crawlRefused", 'false') = 'true' as refused
+           from crawl_run_results r
+          cross join lateral jsonb_to_record(
+                  case when jsonb_typeof(r.data) = 'object' then r.data end
+                ) as d(scope text, "crawlRefused" text, probe text, "javascriptRedirectUrl" text)
+          where r.run_id = $1
+            and d.scope = 'Internal'
+            and coalesce(d.probe, 'false') <> 'true'
+            and (coalesce(d."crawlRefused", 'false') = 'true'
+                 or (r.content_type ilike '%text/html%'
+                     and not coalesce(r.status between 300 and 399, false)
+                     and coalesce(d."javascriptRedirectUrl", '') = ''))
+       ),
        inst as materialized (
          select f.data->>'url' as url,
                 -- Today's catalog grade (currentSeverity.js), not the one
@@ -646,6 +803,11 @@ async function computeCrawlHealth(runId, hasInstances, hidden = []) {
             -- Hidden checks (hiddenChecks.js) count nowhere. Empty for a
             -- project with nothing hidden, which excludes nothing.
             and coalesce(f.data->>'ruleId', '?') <> all($8::text[])
+            -- Cloudflare email-protection links are mailto: links, never
+            -- broken (cdnPaths.js). Crawls stored before the crawler skipped
+            -- them still hold the findings: left out here, so they re-score
+            -- on read (TA-1).
+            and not ${CDN_MANAGED_FINDING_SQL('f.data')}
        ),
        -- What healthAffectedPages and costingRulePages count: page- and
        -- template-scoped findings on scored pages.
@@ -677,6 +839,8 @@ async function computeCrawlHealth(runId, hasInstances, hidden = []) {
            from per_page
        )
        select (select count(*) from scored)::int as html_pages,
+              (select count(*) from found)::int as html_found,
+              (select count(*) from found where refused)::int as refused_pages,
               loss.*,
               -- v7 (siteLevelRules): every rule, whether it is site-scoped
               -- anywhere and whether any page-scoped instance is on a scored page.
@@ -704,6 +868,8 @@ async function computeCrawlHealth(runId, hasInstances, hidden = []) {
       hasInstances,
       hidden: hidden || [],
       htmlPages: Number(row?.html_pages) || 0,
+      htmlFound: row && row.html_found !== undefined && row.html_found !== null ? Number(row.html_found) || 0 : null,
+      refusedPages: Number(row?.refused_pages) || 0,
       loss: row ? {
         error_pages: row.error_pages,
         warning_pages: row.warning_pages,
@@ -753,7 +919,9 @@ async function computeCostingUrls(runId, hidden = []) {
                    on v.run_id = f.run_id and v.finding_id = f.finding_id
                 where f.run_id = $1
                   and coalesce(v.review_status, '') <> all($3)
-                  and coalesce(f.data->>'scope', 'page') = any($2)) i
+                  and coalesce(f.data->>'scope', 'page') = any($2)
+                  -- As computeCrawlHealth: not a Cloudflare email link (TA-1).
+                  and not ${CDN_MANAGED_FINDING_SQL('f.data')}) i
          join wanted w on w.rule = i.rule
          join scored_urls s on s.url = i.url
         group by 1, 2`,
@@ -805,23 +973,29 @@ async function costingUrlsFor(runId) {
  * Rejects on a database error, including a statement timeout
  * (db.isStatementTimeout).
  */
-async function crawlHealthAggregates(runId) {
-  const { promise } = await crawlHealthLookup(runId);
+async function crawlHealthAggregates(runId, opts = {}) {
+  const { promise } = await crawlHealthLookup(runId, opts);
   return promise;
 }
 
 /**
  * crawlHealthAggregates' cache step: the computation's promise, and the cache
  * entry holding it (null for a run still going, which is never kept).
+ *
+ * `includeHidden: true` computes the figures WITH the project's hidden checks
+ * counted — the counter-figure the card states beside the score ("2 checks
+ * hidden (+11 points; 71 with them)", TA-3). Kept under its own cache key, and
+ * only ever asked for when something is hidden.
  */
-async function crawlHealthLookup(runId) {
+async function crawlHealthLookup(runId, { includeHidden = false } = {}) {
   const id = String(runId);
+  const cacheId = includeHidden ? `${id}#withHidden` : id;
   const fingerprint = await crawlRunFingerprint(id);
-  const hidden = fingerprint?.hidden || [];
+  const hidden = includeHidden ? [] : fingerprint?.hidden || [];
   // A run still going changes under the reader: computed, never kept.
   if (!fingerprint?.terminal) return { entry: null, hidden, promise: computeCrawlHealth(id, Boolean(fingerprint?.hasInstances), hidden) };
 
-  const hit = crawlHealthCache.get(id);
+  const hit = crawlHealthCache.get(cacheId);
   if (hit && hit.key === fingerprint.key) {
     if (!hit.failedAt) {
       hit.at = Date.now();
@@ -832,23 +1006,23 @@ async function crawlHealthLookup(runId) {
 
   const entry = { key: fingerprint.key, hidden, at: Date.now(), promise: null, failedAt: null, error: null, urls: null };
   entry.promise = computeCrawlHealth(id, fingerprint.hasInstances, hidden).catch((error) => {
-    if (crawlHealthCache.get(id) === entry) {
+    if (crawlHealthCache.get(cacheId) === entry) {
       if (db.isStatementTimeout(error)) {
         entry.failedAt = Date.now();
         entry.error = error;
       } else {
-        crawlHealthCache.delete(id);
+        crawlHealthCache.delete(cacheId);
       }
     }
     throw error;
   });
   // Least recently used out first; a run's aggregates are small, but a process
   // serving many projects would otherwise keep every crawl it was ever asked about.
-  if (!crawlHealthCache.has(id) && crawlHealthCache.size >= CRAWL_HEALTH_MAX_RUNS) {
+  if (!crawlHealthCache.has(cacheId) && crawlHealthCache.size >= CRAWL_HEALTH_MAX_RUNS) {
     const oldest = [...crawlHealthCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
     if (oldest) crawlHealthCache.delete(oldest[0]);
   }
-  crawlHealthCache.set(id, entry);
+  crawlHealthCache.set(cacheId, entry);
   return { entry, hidden, promise: entry.promise };
 }
 
@@ -884,9 +1058,9 @@ async function withinWait(work, waitMs) {
  * worked out, and the other cards render); or null on any other error, which
  * is what the separate reads returned before and what the card already handles.
  */
-async function crawlHealthWithin(runId, waitMs = CRAWL_HEALTH_WAIT_MS) {
+async function crawlHealthWithin(runId, waitMs = CRAWL_HEALTH_WAIT_MS, opts = {}) {
   try {
-    const out = await withinWait(crawlHealthAggregates(runId), waitMs);
+    const out = await withinWait(crawlHealthAggregates(runId, opts), waitMs);
     return out === CRAWL_HEALTH_SLOW ? { unavailable: true } : out;
   } catch (error) {
     if (db.isStatementTimeout(error)) return { unavailable: true };
@@ -1454,15 +1628,41 @@ const SITE_HEALTH_BASIS = 'the site crawl’s own health score (v7, audited inte
   + 'each page loses 40 points for every kind of error it has and 10 for every kind of warning, '
   + 'up to 100 per page, and the score is 100 less the average loss. Notices are listed but cost nothing. '
   + 'A problem found on most pages counts on every one of them; findings a reviewer marked false '
-  + 'positive or resolved do not count. Problems no audited page carries (site-wide ones such as a blocked '
-  + 'crawler or robots.txt: 5 per error, 2 per warning; ones only on redirects or files: 2 and 1) are '
-  + 'charged once for the site, at most 20 points in all. '
+  + 'positive or resolved do not count. Problems no audited page carries are charged once for the site, '
+  + 'at most 20 points in all: site-wide ones and problems with resource files (a blocked crawler, '
+  + 'robots.txt, unminified or uncached CSS and JavaScript) 5 per error and 2 per warning; page problems '
+  + 'found only on redirects, error pages or other unscored URLs 2 and 1. '
   + 'External pages, redirects, error pages and pages that refused the crawler (bot protection, rate '
   + 'limiting) are not scored, so the score describes the pages of your site that were audited';
 
+/**
+ * The finished crawl the Tech Audit card is scored from: the newest completed
+ * one. A stopped (partial) crawl newer than it is used only when it covered at
+ * least as many pages, or there is no completed crawl at all (TA-14): a crawl
+ * cancelled after 200 pages is not the site's health beside one that read 2,000.
+ */
+function scoredCrawl(runs) {
+  const terminals = (runs || []).filter((r) => ['completed', 'stopped'].includes(r.status));
+  const latest = terminals[0] || null;
+  if (!latest || latest.status === 'completed') return latest;
+  const complete = terminals.find((r) => r.status === 'completed');
+  if (!complete) return latest;
+  const reach = (r) => Number(r.progress?.crawled) || Number(r.summary?.resultCount) || 0;
+  return reach(latest) >= reach(complete) ? latest : complete;
+}
+
+/** "30 Sep" — the day a crawl or analysis finished, as the card's evidence line prints it. */
+const EVIDENCE_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function evidenceDay(at) {
+  const d = new Date(at || '');
+  // Spelled out rather than toLocaleDateString, whose en-GB "Sept" depends on
+  // the runtime's ICU data.
+  return Number.isNaN(d.getTime()) ? null : `${d.getUTCDate()} ${EVIDENCE_MONTHS[d.getUTCMonth()]}`;
+}
+
 function technicalCard(runs, findings, internalPages = null, internalHtmlPages = null, findingInstances = [], affectedPageCounts = null, probes = 0) {
   const module = MODULES[0];
-  const terminal = runs.find((r) => ['completed', 'stopped'].includes(r.status));
+  const terminal = scoredCrawl(runs);
   const inFlight = runs.find((r) => ['queued', 'running', 'paused'].includes(r.status));
 
   // A crawl in progress is the most useful thing this card can say, and it was
@@ -1474,41 +1674,68 @@ function technicalCard(runs, findings, internalPages = null, internalHtmlPages =
     const crawled = Number(inFlight.progress?.crawled);
     const discovered = Number(inFlight.progress?.discovered);
     const hasProgress = Number.isFinite(crawled) && crawled > 0;
+    const runningHeadline = health.state === 'pending'
+      ? 'Crawl queued'
+      : health.state === 'stalled'
+        ? 'Crawl stopped responding'
+        : hasProgress
+          ? `Crawling · ${crawled} page${crawled === 1 ? '' : 's'} so far`
+          : 'Crawl starting';
+    const runningDetail = health.state === 'pending'
+      ? 'Waiting for a crawl worker to pick it up. Nothing is wrong yet; this is queue time.'
+      : health.state === 'stalled'
+        // The one state the product hid completely. A dead crawl looked exactly
+        // like a slow one, and the only way to tell was to read the heartbeat
+        // column by hand.
+        ? `No heartbeat for ${health.silentMinutes} minute(s), so the process running it has `
+          + 'stopped. It is reclaimed automatically within ten minutes, or you can re-run it now.'
+        : Number.isFinite(discovered)
+          ? `${crawled || 0} of ${discovered} discovered page(s) crawled so far.`
+          : 'Findings appear here as soon as the crawl reaches a terminal state.';
+    const status = health.state === 'stalled' ? 'completed_with_errors' : 'running';
+
+    // A re-crawl: the last finished crawl keeps its score, named as such, until
+    // this one finishes (TA-13). Blanking it took Tech out of the composite for
+    // the length of every crawl although the report still opened that crawl.
+    if (terminal) {
+      const finished = technicalCard(runs.filter((r) => r !== inFlight), findings, internalPages,
+        internalHtmlPages, findingInstances, affectedPageCounts, probes);
+      const progress = health.state === 'pending'
+        ? 're-crawl queued'
+        : health.state === 'stalled'
+          ? 're-crawl stopped responding'
+          : `re-crawl in progress${hasProgress ? ` (${crawled.toLocaleString('en-US')} page${crawled === 1 ? '' : 's'} so far)` : ''}`;
+      return {
+        ...finished,
+        // Without a score to keep, the crawl in progress is the news, and the
+        // previous crawl's counts are not shown as if they were this one's.
+        ...(finished.scored ? {} : { headline: runningHeadline, evidence: null }),
+        status,
+        crawlState: health.state,
+        reCrawlInProgress: true,
+        evidenceLine: [finished.evidenceLine, progress].filter(Boolean).join(' · '),
+        detail: [`${runningHeadline}. The score is from the last finished crawl until this one completes`,
+          finished.detail].filter(Boolean).join(' · '),
+        inFlightRunId: inFlight.id,
+        previousRunId: terminal.id,
+      };
+    }
 
     return {
       ...module,
       // A stalled crawl is not "running" — saying so would be the same lie as a
       // card that reports a failed run as healthy.
-      status: health.state === 'stalled' ? 'completed_with_errors' : 'running',
+      status,
       scored: false,
       score: null,
-      headline: health.state === 'pending'
-        ? 'Crawl queued'
-        : health.state === 'stalled'
-          ? 'Crawl stopped responding'
-          : hasProgress
-            ? `Crawling · ${crawled} page${crawled === 1 ? '' : 's'} so far`
-            : 'Crawl starting',
-      detail: health.state === 'pending'
-        ? 'Waiting for a crawl worker to pick it up. Nothing is wrong yet; this is queue time.'
-        : health.state === 'stalled'
-          // The one state the product hid completely. A dead crawl looked exactly
-          // like a slow one, and the only way to tell was to read the heartbeat
-          // column by hand.
-          ? `No heartbeat for ${health.silentMinutes} minute(s), so the process running it has `
-            + 'stopped. It is reclaimed automatically within ten minutes, or you can re-run it now.'
-          : Number.isFinite(discovered)
-            ? `${crawled || 0} of ${discovered} discovered page(s) crawled so far.`
-            : 'Findings appear here as soon as the crawl reaches a terminal state.',
+      headline: runningHeadline,
+      detail: runningDetail,
       crawlState: health.state,
       updatedAt: inFlight.started_at || inFlight.created_at,
-      // The previous crawl's run id, so "View report" still reaches the last real
-      // result rather than an empty in-progress one.
-      runId: terminal?.id || inFlight.id,
-      // No evidence block: this crawl has measured nothing yet, and the previous
-      // crawl's counts presented on a card about this one would be misread.
+      runId: inFlight.id,
+      // No evidence block: this crawl has measured nothing yet.
       evidence: null,
-      previousRunId: terminal?.id || null,
+      previousRunId: null,
     };
   }
 
@@ -1567,16 +1794,34 @@ function technicalCard(runs, findings, internalPages = null, internalHtmlPages =
     ? moduleEvidence.siteRefusedLine(String(JSON.stringify(blockedFinding.detail || '')).match(/\b(403|429|503)\b/)?.[1])
     : null;
 
+  // What the score covers, in HTML pages (TA-5): thoughtworks' 85 describes
+  // 2,663 of 10,516 HTML pages, 7,853 of which refused the crawler. Counting
+  // every internal URL ("10 of 83 crawled pages", 73 of them images and files)
+  // read as a coverage failure where there was none. Refusals are said apart.
+  const found = affectedPageCounts?.found || null;
+  const fmt = (n) => Number(n).toLocaleString('en-US');
+  const scoredOf = siteScore
+    ? (found && found.html >= siteScore.denominator
+      ? `${fmt(siteScore.denominator)} of ${fmt(found.html)} HTML page${found.html === 1 ? '' : 's'}`
+      : `${fmt(siteScore.denominator)} HTML page${siteScore.denominator === 1 ? '' : 's'}`)
+    : null;
+  const refused = found && found.refused ? `${fmt(found.refused)} refused` : null;
+  const day = evidenceDay(terminal.finished_at || terminal.created_at);
+
   return {
     ...module,
     status: displayRunStatus(terminal),
     scored: siteScore !== null,
     score: siteScore === null ? null : siteScore.score,
     scoreBasis: siteScore === null ? null : SITE_HEALTH_BASIS,
-    // What the score covers: thoughtworks' 83 described 2,663 of 10,000+ pages.
-    coverage: siteScore && pages
-      ? `${siteScore.denominator.toLocaleString('en-US')} of ${pages.toLocaleString('en-US')} crawled pages scored`
-      : null,
+    coverage: scoredOf ? `${scoredOf} scored${refused ? ` (${refused})` : ''}` : null,
+    // The card contract's visible line: which crawl, and what the score covers.
+    // "Crawl of 30 Sep · 1,704 of 1,850 HTML pages · 7,853 refused".
+    evidenceLine: [
+      day ? `${terminal.status === 'stopped' ? 'Stopped crawl' : 'Crawl'} of ${day}` : null,
+      scoredOf,
+      refused,
+    ].filter(Boolean).join(' · ') || null,
     // What costs points, counted the way the score counts it. The raw finding
     // counts ("7,863 error-level findings" on thoughtworks, where 9 pages carry
     // an error that costs points) stay in the detail line, labelled as listed.
@@ -1619,6 +1864,9 @@ function technicalCard(runs, findings, internalPages = null, internalHtmlPages =
       // The (i) quoted pages CRAWLED here: thoughtworks read "the average across
       // all 10,000 pages" when 2,663 were scored.
       pagesScored: siteScore ? siteScore.denominator : null,
+      // The HTML pages found inside the budget and how many refused us (TA-5).
+      htmlPagesFound: found ? found.html : null,
+      pagesRefused: found ? found.refused : null,
       externalChecked: external,
       resultCount: results,
       robotsStatus: terminal.summary?.robotsStatus || null,
@@ -1632,17 +1880,47 @@ function technicalCard(runs, findings, internalPages = null, internalHtmlPages =
  * out of its score and counts (hiddenChecks.js), and a reader comparing it with
  * an unfiltered export has to be told why the numbers differ. Unchanged when
  * nothing is hidden.
+ *
+ * `scoreWithHidden` is the same crawl scored with the hidden checks counted
+ * (crawlHealthWithin with includeHidden). With it the card states the
+ * counter-figure in `adjustmentNote`, which the card shows in the default view
+ * (TA-3): Eventgroove's 82 is 29 with its three hidden checks, and a note in
+ * the hidden detail line was the only trace of it.
  */
-function withHiddenChecks(card, hidden) {
+function withHiddenChecks(card, hidden, { scoreWithHidden = null } = {}) {
   const ids = hiddenChecks.hiddenRuleIds(hidden);
   if (!card || !ids.length) return card;
-  const note = `${ids.length} check${ids.length === 1 ? '' : 's'} hidden — excluded from this score`;
+  const n = `${ids.length} check${ids.length === 1 ? '' : 's'} hidden`;
+  const note = `${n} — excluded from this score`;
+  const scored = card.scored && Number.isFinite(card.score);
+  const withThem = Number.isFinite(scoreWithHidden) ? Math.round(scoreWithHidden) : null;
+  let adjustmentNote = note;
+  if (scored && withThem !== null) {
+    const lift = Math.round(card.score) - withThem;
+    adjustmentNote = lift === 0
+      ? `${n} (no change to the score)`
+      : `${n} (${lift > 0 ? '+' : '−'}${Math.abs(lift)} point${Math.abs(lift) === 1 ? '' : 's'}; ${withThem} with them)`;
+  }
   return {
     ...card,
     hiddenChecks: ids,
     hiddenChecksNote: note,
+    scoreWithHidden: scored ? withThem : null,
+    adjustmentNote,
     detail: card.detail ? `${card.detail} · ${note}` : note,
   };
+}
+
+/**
+ * The Tech Audit score of `run` with the project's hidden checks counted, or
+ * null when it cannot be had in time. Only asked for when something is hidden.
+ */
+async function techScoreWithHidden(run, waitMs = CRAWL_HEALTH_WAIT_MS) {
+  if (!run) return null;
+  const { htmlPages, affected, pending } = healthInputs(await crawlHealthWithin(run.id, waitMs, { includeHidden: true }));
+  if (pending) return null;
+  const health = siteHealth(run, htmlPages, [], affected);
+  return health && Number.isFinite(health.score) ? health.score : null;
 }
 
 /**
@@ -1685,8 +1963,12 @@ async function seoGeoSideScores(runId) {
   // while its own report showed the gated one.
   const t3 = `(select jsonb_agg(c) from jsonb_array_elements(payload->'native'->'findings'->'checks') c
                 where c->>'id' = 'T3') as checks`;
+  // With the page's stored facts, so each page is read under today's rules
+  // as the headline is (moduleEvidence.seoGeoPageRescore): a bot wall is left
+  // out, and the sides come from today's scoring of the stored checks.
+  const facts = `${moduleEvidence.seoGeoFactsSql('payload')} as "storedFacts"`;
   let source = await db.rows(
-    `select payload->'native'->'findings'->'scores' as scores, ${t3}
+    `select score, payload->'native'->'findings'->'scores' as scores, ${t3}, ${facts}
        from project_module_page_runs
       where run_id = $1 and status = 'completed' and score is not null`,
     [runId]
@@ -1697,13 +1979,21 @@ async function seoGeoSideScores(runId) {
   source = source.filter((r) => r.scores);
   if (!source.length) {
     const own = await db.maybeOne(
-      `select payload->'native'->'findings'->'scores' as scores, ${t3} from project_module_runs where id = $1`,
+      `select score, payload->'native'->'findings'->'scores' as scores, ${t3}, ${facts}
+         from project_module_runs where id = $1`,
       [runId]
     );
     if (own?.scores) source = [own];
   }
-  const sides = source.map(({ scores, checks }) => (
-    withAxisScores({ findings: { scores, checks: checks || [] } }).findings.scores));
+  const sides = source.map(({ score, scores, checks, storedFacts }) => {
+    const findings = storedFacts && Array.isArray(storedFacts.checks)
+      ? { checks: storedFacts.checks, meta: { http_status: storedFacts.status ?? null, page_intent: storedFacts.intent ?? null } }
+      : null;
+    const r = moduleEvidence.seoGeoPageRescore(score, findings);
+    if (r.unscored) return null;
+    if (r.scores) return r.scores;
+    return withAxisScores({ findings: { scores, checks: checks || [] } }).findings.scores;
+  }).filter(Boolean);
   const mean = (key) => {
     const values = sides.map((s) => s?.[key]?.score).filter(Number.isFinite);
     return values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null;
@@ -1742,6 +2032,68 @@ async function seoGeoSideScores(runId) {
   return { seo, geo, pages: sides.length, seoDetail: sideDetail('seo'), geoDetail: sideDetail('geo') };
 }
 
+const BLOCKED_STATUS_TEXT = 'Blocked — not measured';
+
+/**
+ * SEO & GEO and Agent Readiness: what the card's figure covers and when,
+ * and whether the site refused the audit.
+ *
+ *   evidenceLine  "Homepage only · 9 Oct", "5 of 6 pages scored · 12 Oct"
+ *                 (Agent Readiness: "Homepage · 16 Nov", "5 pages · 16 Nov")
+ *   blocked       true when nothing was measured because the site refused or
+ *                 walled the audit (moduleEvidence's re-score on read, or a
+ *                 refused run's `reason`). No score; the overview verdict
+ *                 reads it.
+ *
+ * The page counts come from the run's coverage line (`band`, rebuilt from its
+ * pages on read by moduleEvidence.reconcilePageRun and the re-scores).
+ */
+function withPerPageEvidence(card, terminal) {
+  if (!card || !terminal || !['seo_geo', 'agent_readiness'].includes(card.key)) return card;
+  if (terminal.status === 'failed') return card;
+  const day = evidenceDay(terminal.finished_at || terminal.created_at);
+  const band = String(terminal.band || '').trim();
+  const partial = band.match(/^(\d+) of (\d+) pages? scored$/);
+  const all = band.match(/^(\d+) pages? audited$/);
+  const homepage = /^Homepage audited$/.test(band) || (all && Number(all[1]) === 1) || (partial && Number(partial[2]) === 1);
+  const isSeo = card.key === 'seo_geo';
+  const covers = homepage
+    ? (isSeo ? 'Homepage only' : 'Homepage')
+    : partial
+      ? `${partial[1]} of ${partial[2]} pages scored`
+      : all
+        ? `${all[1]} pages${isSeo ? ' scored' : ''}`
+        : null;
+  const out = { ...card, evidenceLine: [covers, day].filter(Boolean).join(' · ') || null };
+  if (terminal.blocked || terminal.reason === 'site_blocked') {
+    return {
+      ...out,
+      blocked: true,
+      scored: false,
+      score: null,
+      scoreBasis: null,
+      sideScores: undefined,
+      statusText: BLOCKED_STATUS_TEXT,
+      headline: BLOCKED_STATUS_TEXT,
+      // Its findings described the refusal, not the site.
+      evidence: null,
+    };
+  }
+  return out;
+}
+
+/**
+ * The AI Visibility card's evidence line, and its failed run's real cause
+ * when the project has no questions (moduleEvidence `noQuestions`, AV-14).
+ */
+function withAiVisibilityEvidence(card, terminal) {
+  if (!card || !terminal) return card;
+  if (terminal.status === 'failed' && terminal.noQuestions) {
+    return { ...card, headline: 'No questions written — redo setup', detail: cardLine(terminal.error) };
+  }
+  return terminal.evidenceLine ? { ...card, evidenceLine: terminal.evidenceLine } : card;
+}
+
 /**
  * Hub and Spoke: the card follows the analysis Content Architect is showing.
  *
@@ -1765,7 +2117,12 @@ async function freshHubSpokeTerminal(projectId, terminal) {
             (select round(avg(coalesce((c->>'health')::numeric, 0)))
                from jsonb_array_elements(coalesce(a.data->'clusters', '[]'::jsonb)) c)::int as mean_health,
             (select count(*) from jsonb_array_elements(coalesce(a.data->'clusters', '[]'::jsonb)) c
-              where (c->>'isGap')::boolean)::int as gaps
+              where (c->>'isGap')::boolean)::int as gaps,
+            -- Which health formula made it (fullAnalysis.js healthVersion; absent
+            -- = v1), and which page selection: what the change chip compares.
+            a.data->>'healthVersion' as health_version,
+            coalesce(a.data->'selection'->'summary'->>'version', a.data->'selection'->>'version') as selection_version,
+            a.data->'selection'->'summary'->>'scope' as selection_scope
        from content_architect_projects ca
        join content_architect_artifacts a on a.project_id = ca.id and a.kind = 'full_analysis'
       where ca.platform_project_id = $1`,
@@ -1798,6 +2155,111 @@ async function freshHubSpokeTerminal(projectId, terminal) {
     reportRef: row.ca_id,
     finished_at: row.updated_at,
     created_at: row.updated_at,
+    // The analysis's own facts, for the evidence line, the method check and
+    // the change chip (moduleRunFacts' shape). The run row it spreads over
+    // is older than this analysis and describes another one.
+    analysisFacts: {
+      pagesAnalyzed: Number(row.pages) || 0,
+      clusterCount: Number(row.clusters) || 0,
+      healthVersion: row.health_version === null || row.health_version === undefined ? null : Number(row.health_version),
+      selectionVersion: row.selection_version ?? null,
+      scope: row.selection_scope ?? null,
+    },
+  };
+}
+
+// ── Hub and Spoke: which formula, what it covers, and a run in flight ──────
+
+/**
+ * The cluster health formula a Hub and Spoke result was made with: the stamp
+ * (analysis or run payload `healthVersion`) when there is one; otherwise the
+ * v2 runner's basis names "(v2)", and anything else was made with v1. Health is
+ * stored when an analysis is made and never recomputed (HS-02).
+ */
+function hubSpokeMethodVersion({ healthVersion = null, basis = null } = {}) {
+  const v = Number(healthVersion);
+  if (healthVersion !== null && healthVersion !== undefined && Number.isFinite(v) && v > 0) return v;
+  return /\(v2\)/.test(String(basis || '')) ? 2 : 1;
+}
+
+/** A terminal's facts: the fresh analysis's when the card reads one, else its run's. */
+function hubSpokeFactsOf(terminal, runFacts) {
+  if (!terminal) return null;
+  if (terminal.analysisFacts) return { ...terminal.analysisFacts, basis: terminal.score_basis || null };
+  return runFacts?.get(String(terminal.id)) || { basis: terminal.score_basis || null };
+}
+
+const HUB_SPOKE_EARLIER_METHOD = 'Scored with the earlier method; re-run for the current one';
+
+/**
+ * The Hub and Spoke card's evidence line, method version and archived-topics
+ * counter-figure, from the terminal it was built from. `facts` is
+ * hubSpokeFactsOf for that terminal. Unchanged without a score.
+ *
+ *   evidenceLine    "Analysis of 16 Nov · 290 pages in 24 topics"
+ *   methodVersion   the formula the score was made with; with methodCurrent
+ *                   false the card is not explained with today's formula, and
+ *                   methodNote says so (HS-02)
+ *   adjustmentNote  "3 topics archived (74; 69 with them)" (HS-11)
+ */
+function withHubSpokeEvidence(card, terminal, facts) {
+  if (!card || !terminal || !(card.scored && Number.isFinite(card.score))) return card;
+  const { CLUSTER_HEALTH_VERSION } = require('../contentArchitect/config');
+  const day = evidenceDay(terminal.finished_at || terminal.created_at);
+  const archived = Number(terminal.archivedClusterCount) || 0;
+  // With topics archived the figures are the filtered analysis's
+  // (archivedClusters.applyToRun), not the stored run's.
+  const pages = archived && Number.isFinite(terminal.pagesAnalyzed) ? terminal.pagesAnalyzed : facts?.pagesAnalyzed;
+  const topics = archived && Number.isFinite(terminal.clusterCount) ? terminal.clusterCount : facts?.clusterCount;
+  const covers = Number.isFinite(pages) && Number.isFinite(topics)
+    ? `${pages.toLocaleString('en-US')} page${pages === 1 ? '' : 's'} in ${topics.toLocaleString('en-US')} topic${topics === 1 ? '' : 's'}`
+    : null;
+  const methodVersion = hubSpokeMethodVersion({ healthVersion: facts?.healthVersion, basis: facts?.basis || terminal.score_basis });
+  const methodCurrent = methodVersion === CLUSTER_HEALTH_VERSION;
+  const out = {
+    ...card,
+    evidenceLine: [day ? `Analysis of ${day}` : null, covers].filter(Boolean).join(' · ') || null,
+    methodVersion,
+    methodCurrent,
+    ...(methodCurrent ? {} : { methodNote: HUB_SPOKE_EARLIER_METHOD }),
+  };
+  if (archived) {
+    const phrase = `${archived} topic${archived === 1 ? '' : 's'} archived`;
+    const withThem = Number.isFinite(terminal.scoreWithArchived) ? terminal.scoreWithArchived : null;
+    out.scoreWithArchived = withThem;
+    out.adjustmentNote = withThem === null
+      ? `${phrase} — left out of this score`
+      : `${phrase} (${Math.round(card.score)}; ${withThem} with them)`;
+  }
+  return out;
+}
+
+/**
+ * The Hub and Spoke card while a run is in flight: the last result keeps its
+ * score, named as the last result (HS-03). The per-page wording ("Auditing the
+ * first page") never fitted a module that audits no pages, and with runs queued
+ * back to back during a crawl the card had no number most of the day. Null
+ * when there is no scored result to keep — the caller builds the usual card.
+ */
+function hubSpokeInFlightCard(module, entry) {
+  const inFlight = entry?.inFlight;
+  const terminal = entry?.terminal;
+  if (!inFlight || !terminal || !['completed', 'completed_with_errors'].includes(terminal.status)
+    || terminal.reportMissing || terminal.score === null || terminal.score === undefined
+    || !Number.isFinite(Number(terminal.score))) return null;
+  const last = evidenceCard(module, { terminal });
+  if (!last.scored) return null;
+  const queued = inFlight.status === 'queued';
+  return {
+    ...last,
+    status: queued ? 'queued' : 'running',
+    reRunInProgress: true,
+    detail: [`${queued ? 'Re-analysis queued' : 'Re-analysing'} — showing the last result until it finishes`, last.detail]
+      .filter(Boolean).join(' · '),
+    updatedAt: last.updatedAt,
+    moduleRunId: inFlight.id,
+    inFlightRunId: inFlight.id,
+    lastRunId: terminal.id,
   };
 }
 
@@ -1845,6 +2307,8 @@ async function liveAiVisibilityTerminal(projectRow, terminal, { inFlight = null 
       enginesUnavailable: live?.built?.meta?.enginesUnavailable || [],
       latestRunFailed: live?.built?.meta?.latestRunFailed || [],
       latestRunAt: live?.built?.meta?.latestRun?.at || null,
+      // Where the report's window ends: the card's figure is "to" this day.
+      windowTo: live?.built?.meta?.period?.to || null,
       stale: live?.profileStale || null,
     };
     // One entry per project: an older key can never be read again.
@@ -1877,6 +2341,10 @@ async function liveAiVisibilityTerminal(projectRow, terminal, { inFlight = null 
       ? null
       : 'the AI Visibility report\u2019s score: named in answers 40%, position 25%, sentiment 20%, cited 15%';
   }
+  // "To 22 Sep · 60 answers · 3 engines": the window the figure covers and what
+  // it rests on, on the card itself; engines that answered nothing show as
+  // "1 of 3 engines" (AV-5, AV-11).
+  if (value.consulted && value.built) out.evidenceLine = aivEvidenceLine(value);
   // What the figure rests on: how many answers, from how many engines.
   if (value.consulted && value.enginesAsked) {
     // Silent all period and failed on the latest run are different claims,
@@ -1896,13 +2364,38 @@ async function liveAiVisibilityTerminal(projectRow, terminal, { inFlight = null 
   }
   // The dashboard shows this module as a percentage: the share of AI answers
   // that name the brand \u2014 the report's "Mentioned in AI answers" figure.
-  if (value.named !== null) {
+  // Not below the report's own floor: "0%" from 3 answers has a 95% range of
+  // 0-56% and read "Rarely named" (AV-6).
+  if (value.named !== null && value.answers < AIV_MIN_ANSWERS) {
+    out.metric = {
+      value: null,
+      display: '—',
+      unit: `${value.answers} answer${value.answers === 1 ? '' : 's'} — too few`,
+      tag: 'Too few answers',
+    };
+  } else if (value.named !== null) {
     out.metric = { value: value.named * 100, display: pctDisplay(value.named * 100), unit: 'of AI answers', tag: 'Measured' };
   } else if (value.built) {
     // The report reads the last 30 days, and this project's answers are older.
     out.metric = { value: null, display: '—', unit: 'no AI answers in the last 30 days', tag: 'Re-run due' };
   }
   return out;
+}
+
+// The report's floor for a headline (aiVisibilityLite/report.js
+// MIN_MEASURED_FOR_SCORE): below it the card shows no percentage.
+const AIV_MIN_ANSWERS = 10;
+
+/** "To 22 Sep · 60 answers · 3 engines"; "… · 1 of 3 engines" when some answered nothing. */
+function aivEvidenceLine({ windowTo = null, answers = 0, enginesMeasured = 0, enginesAsked = 0 } = {}) {
+  const day = evidenceDay(windowTo);
+  const n = Number(answers) || 0;
+  const engines = enginesAsked
+    ? (enginesMeasured < enginesAsked
+      ? `${enginesMeasured} of ${enginesAsked} engines`
+      : `${enginesAsked} engine${enginesAsked === 1 ? '' : 's'}`)
+    : null;
+  return [day ? `To ${day}` : null, `${n} answer${n === 1 ? '' : 's'}`, engines].filter(Boolean).join(' · ');
 }
 
 /**
@@ -1971,15 +2464,36 @@ function competitorMetric(domains) {
   return { value: Math.min(100, pct), display: pctDisplay(pct), unit: `of ${strongest.domain}\u2019s traffic`, rank, tag: 'Market position' };
 }
 
-/** competitorMetric over a stored competitor run's payload. */
-async function competitorRunMetric(runId) {
+/** A stored competitor run's domains, in competitorMetric's shape. */
+async function competitorRunDomains(runId) {
   const row = await db.maybeOne(
     `select payload->'domains' as domains from project_module_runs where id = $1`,
     [runId],
   );
-  return competitorMetric((row?.domains || []).map((d) => ({
+  return (row?.domains || []).map((d) => ({
     domain: d.domain, isClient: Boolean(d.isClient), traffic: d.organicTraffic ?? null,
-  })));
+  }));
+}
+
+/** competitorMetric over a stored competitor run's payload. */
+async function competitorRunMetric(runId) {
+  return competitorMetric(await competitorRunDomains(runId));
+}
+
+/**
+ * Why the automatic competitor search found nobody, from the run that tried
+ * (moduleRunners.autoDiscoverCompetitors' note), or null when it did not run
+ * or did not fail: "Semrush answered 403." — said on the card instead of
+ * offering the search again (CR-16).
+ */
+function discoveryFailure(terminal) {
+  const note = String(terminal?.note || '');
+  if (!terminal || terminal.status === 'completed') return null;
+  const failed = note.match(/^Auto-discovery found no competitors: ([\s\S]*?)\s*$/);
+  if (failed) return `${failed[1].replace(/\.?\s*$/, '')}.`;
+  if (/^Auto-discovery found no competitor candidates/.test(note)) return 'it found no competitor candidates for this site.';
+  const unsaved = note.match(/^Auto-discovery found \d+ candidate\(s\), but none could be saved/);
+  return unsaved ? 'it found candidates, but none could be saved.' : null;
 }
 
 function evidenceCard(module, entry) {
@@ -2258,7 +2772,10 @@ const QUALITY_MODULES = ['technical', 'seo_geo', 'agent_readiness', 'hub_spoke']
 
 function buildComposite(modules) {
   const quality = modules.filter((m) => QUALITY_MODULES.includes(m.key));
-  const scored = quality.filter((m) => m.scored && Number.isFinite(m.score));
+  // A score read from the site's refusal (`blocked`, 8x8's SEO & GEO 45 from an
+  // HTTP 429 page) or a card whose analysis is gone ("Re-run needed") does not
+  // describe the site, so it is not averaged in.
+  const scored = quality.filter((m) => m.scored && Number.isFinite(m.score) && m.blocked !== true && !m.needsRerun);
   if (!scored.length) {
     return { value: null, scoredModules: 0, totalModules: quality.length, status: 'insufficient_data', basis: COMPOSITE_BASIS };
   }
@@ -2306,10 +2823,15 @@ function competitorHostKey(v) {
 
 /**
  * Does the Competitor Analysis page compare a different rival set from the
- * one this card measured? The card's set is the project run's domains (or,
- * for a card read from the tool, the project's own competitor list); the
- * page's set is the linked tool client's competitors. Null when they match or
- * there is nothing to compare.
+ * one this card measured? The card's set is the project run's rivals (or, for
+ * a card read from the tool, the project's own competitor list); the page's set
+ * is the rivals in the snapshot the page actually shows — the linked tool
+ * client's latest run — not the client's saved list (CR-1). The saved list can
+ * carry a www/bare duplicate or a stale entry the page never measured: Gentle
+ * Dental's run and page both read 7.5% against aspendental.com from one
+ * snapshot, and the card hid it because the list also held www.aspendental.com
+ * and another client's site. Hosts are compared without www, deduplicated.
+ * Null when they match, or the page shows no snapshot to disagree with.
  */
 async function competitorListDrift(project, card, runId) {
   const primaryHost = competitorHostKey(project?.primaryDomain?.host || project?.legacyUrl || project?.url);
@@ -2318,35 +2840,49 @@ async function competitorListDrift(project, card, runId) {
   const clients = await caStore.getClients().catch(() => []);
   const tool = clients.find((c) => competitorHostKey(c.domain) === primaryHost);
   if (!tool) return null;
-  const toolHosts = (tool.competitors || []).map((c) => competitorHostKey(c.domain)).filter(Boolean);
+  const snapshot = await caStore.getSnapshot(tool.id).catch(() => null);
+  const pageHosts = uniqueHosts((snapshot?.domains || []).filter((d) => !d.isClient).map((d) => d.domain));
+  if (!pageHosts.length) return null;
+  const pageDay = evidenceDay(snapshot.capturedAt);
 
-  let cardHosts;
   if (card.source === 'competitor_analysis_tool') {
-    // The card shows the tool's own numbers, so it agrees with the page; it
+    // The card shows the page's own numbers, so it agrees with the page; it
     // can only disagree with the project's list.
-    cardHosts = toolHosts;
-    const projectHosts = (project.competitors || []).map((d) => competitorHostKey(d.host || d.origin)).filter(Boolean);
-    if (!projectHosts.length || sameHostSet(projectHosts, toolHosts)) return null;
+    const projectHosts = uniqueHosts((project.competitors || []).map((d) => d.host || d.origin));
+    if (!projectHosts.length || sameHostSet(projectHosts, pageHosts)) return null;
     return {
-      pageCompetitors: toolHosts,
+      pageCompetitors: pageHosts,
       projectCompetitors: projectHosts,
-      note: `Measured against the Competitor Analysis page's list (${toolHosts.join(', ')}), not this project's competitors`,
+      pageCapturedAt: snapshot.capturedAt || null,
+      note: `Measured against the Competitor Analysis page's list (${pageHosts.join(', ')}), not this project's competitors`,
     };
   }
   if (!runId) return null;
   const row = await db.maybeOne(`select payload->'domains' as domains from project_module_runs where id = $1`, [runId]);
-  cardHosts = (row?.domains || []).filter((d) => !d.isClient).map((d) => competitorHostKey(d.domain)).filter(Boolean);
-  if (!cardHosts.length || !toolHosts.length || sameHostSet(cardHosts, toolHosts)) return null;
+  const cardHosts = uniqueHosts((row?.domains || []).filter((d) => !d.isClient).map((d) => d.domain));
+  if (!cardHosts.length || sameHostSet(cardHosts, pageHosts)) return null;
   return {
-    pageCompetitors: toolHosts,
+    pageCompetitors: pageHosts,
     projectCompetitors: cardHosts,
-    note: `The Competitor Analysis page compares a different list (${toolHosts.join(', ')}) from this project's run (${cardHosts.join(', ')})`,
+    pageCapturedAt: snapshot.capturedAt || null,
+    note: `This figure is from this project's run against ${cardHosts.join(', ')}; the Competitor Analysis `
+      + `page compares ${pageHosts.join(', ')}${pageDay ? ` (run of ${pageDay})` : ''}`,
   };
+}
+
+/** Hosts without scheme, www or path, each once. */
+function uniqueHosts(values) {
+  return [...new Set((values || []).map(competitorHostKey).filter(Boolean))];
 }
 
 /**
  * The competitor card once its rival list is known to differ from the
  * Competitor Analysis page's (competitorListDrift).
+ *
+ * The card keeps its own figure and says what it was measured against (CR-3).
+ * Withholding it ("—, competitor lists differ") left 4 of 17 measured projects
+ * with no market figure, and the instruction to fix it sat in the hidden
+ * detail line. The difference is said in the visible evidence line.
  */
 function withCompetitorDrift(card, drift) {
   if (!drift) return card;
@@ -2360,21 +2896,13 @@ function withCompetitorDrift(card, drift) {
       detail: [card.detail, drift.note].filter(Boolean).join(' · '),
     };
   }
-  // UX-221 residual: withholding only the rank still left two different
-  // percentages (30% here, 7.8% on the page). The card's figures come from the
-  // project's run against another rival set, so while the lists differ NO
-  // market figure is shown here (nor in the executive summary's Market chip,
-  // which reads this metric) — the page is the one place a number appears, and
-  // the card says how to make the two agree.
   return {
     ...card,
-    metric: {
-      ...(card.metric || {}), value: null, display: '—', unit: 'competitor lists differ', rank: null, withheld: true,
-    },
-    headline: 'Not shown: this project and the Competitor Analysis page compare different competitors',
     competitorListDiffers: drift,
-    detail: `${drift.note}. Open Competitor Analysis and choose “Use the project’s competitors”, `
-      + 'then run it, to see one market figure on both screens.',
+    comparisonNote: drift.note,
+    evidenceLine: [card.evidenceLine, 'the Competitor Analysis page compares other rivals'].filter(Boolean).join(' · '),
+    detail: [card.detail, `${drift.note}. Open Competitor Analysis and choose “Use the project’s competitors” `
+      + 'to see the same rivals on both screens.'].filter(Boolean).join(' · '),
   };
 }
 
@@ -2476,11 +3004,16 @@ async function competitorCardFromTool(project) {
 //   technical   the previous crawl, re-scored now with today's formula, so a
 //               formula change never reads as the site getting better or worse;
 //               a different page budget is flagged rather than compared.
-//   page/hub    the previous completed run's stored score; when its scoring
-//               basis differs from this run's, the method changed in between,
-//               and the card says that instead of showing an arrow.
-// Under one point either way is "no change".
+//   page/hub    the previous completed run's stored score, only when the two
+//               runs measured the same thing (comparability below). Otherwise
+//               the card says why instead of showing an arrow: "Different pages
+//               audited" when the pages (or, for Hub and Spoke, the page
+//               selection) differ, "Scoring method updated" only when the
+//               method itself did.
+// Under one point either way is "no change"; for Hub and Spoke, 5 points or
+// less (repeat runs on an unchanged crawl move 2–8, HS-06).
 const CHANGE_MODULES = ['seo_geo', 'agent_readiness', 'hub_spoke'];
+const HUB_SPOKE_NOISE = 5;
 
 function changeOf(current, previous, since, extra = {}) {
   if (!Number.isFinite(current) || !Number.isFinite(previous)) return null;
@@ -2494,16 +3027,23 @@ function changeOf(current, previous, since, extra = {}) {
   };
 }
 
-/** The finished crawl before the latest one, which technicalChange compares against. */
+/**
+ * The finished crawl before the one the card is scored from (scoredCrawl),
+ * which technicalChange compares against.
+ */
 function previousTerminalCrawl(crawlRuns) {
-  return crawlRuns.filter((r) => ['completed', 'stopped'].includes(r.status))[1] || null;
+  const latest = scoredCrawl(crawlRuns);
+  if (!latest) return null;
+  const at = Date.parse(latest.created_at || '');
+  return (crawlRuns || []).find((r) => r !== latest && ['completed', 'stopped'].includes(r.status)
+    && (!Number.isFinite(at) || !(Date.parse(r.created_at || '') > at))) || null;
 }
 
 // `prevHealth` is crawlHealthWithin's answer for the previous crawl, started by
 // the caller alongside the latest crawl's rather than after it.
 async function technicalChange(crawlRuns, currentScore, prevHealth = undefined) {
-  const terminals = crawlRuns.filter((r) => ['completed', 'stopped'].includes(r.status));
-  const [latest, prev] = terminals;
+  const latest = scoredCrawl(crawlRuns);
+  const prev = previousTerminalCrawl(crawlRuns);
   if (!latest || !prev || !Number.isFinite(currentScore)) return null;
   const { htmlPages: pages, affected: counts, pending } = healthInputs(
     await (prevHealth === undefined ? crawlHealthWithin(prev.id) : prevHealth),
@@ -2522,6 +3062,78 @@ async function technicalChange(crawlRuns, currentScore, prevHealth = undefined) 
   return change;
 }
 
+/**
+ * What each stored run measured, by run id: the audited page set (a count and
+ * a digest of the sorted URLs; a single-page run is its target URL), and for
+ * Hub and Spoke the analysis's figures, formula and page selection.
+ */
+async function moduleRunFacts(runIds) {
+  const ids = [...new Set((runIds || []).filter(Boolean).map(String))];
+  if (!ids.length) return new Map();
+  const PAGES = `jsonb_array_elements(case when jsonb_typeof(payload->'pages') = 'array'
+                                           then payload->'pages' else '[]'::jsonb end) p`;
+  const rows = await db.rows(
+    `select id, score_basis, target_url,
+            (select count(*) from ${PAGES})::int as page_count,
+            (select md5(string_agg(lower(p->>'url'), '|' order by lower(p->>'url'))) from ${PAGES}) as page_sig,
+            payload->>'pagesAnalyzed' as pages_analyzed,
+            payload->>'clusterCount' as cluster_count,
+            payload->>'healthVersion' as health_version,
+            payload->>'selectionVersion' as selection_version,
+            payload->>'scope' as scope
+       from project_module_runs
+      where id::text = any($1::text[])`,
+    [ids],
+  );
+  const num = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
+  return new Map((rows || []).map((r) => [String(r.id), {
+    pageCount: Number(r.page_count) || 0,
+    pageSig: Number(r.page_count) ? r.page_sig : (r.target_url ? `url:${String(r.target_url).toLowerCase()}` : null),
+    pagesAnalyzed: num(r.pages_analyzed),
+    clusterCount: num(r.cluster_count),
+    healthVersion: num(r.health_version),
+    selectionVersion: r.selection_version ?? null,
+    scope: r.scope ?? null,
+    basis: r.score_basis || null,
+  }]));
+}
+
+const NOT_COMPARED = {
+  method: 'Scoring method updated since the previous run, so the two are not compared',
+  pages: 'Different pages audited, so the two runs are not compared',
+  topics: 'Topics archived for this client since the previous run, so the two are not compared',
+};
+
+/**
+ * Why two runs of one module cannot be compared — 'method', 'pages' or
+ * 'topics' — or null when they can. `now` and `then` are moduleRunFacts
+ * entries (the current card's: hubSpokeFactsOf). A basis string is NOT a proxy
+ * for the page set: per-page bases name their page counts ("Mean of 12 page
+ * score(s) from …"), so a homepage-only setup run read as "scoring method
+ * updated" (SG-8, AR-9, HS-07). The method is the basis without its counts.
+ */
+function comparability(key, now, then, { archived = 0 } = {}) {
+  if (!now || !then) return null;
+  if (key === 'hub_spoke') {
+    if (hubSpokeMethodVersion(now) !== hubSpokeMethodVersion(then)) return 'method';
+    if ((now.selectionVersion ?? null) !== (then.selectionVersion ?? null)
+      || (now.scope ?? null) !== (then.scope ?? null)) return 'pages';
+    const a = Number(now.pagesAnalyzed);
+    const b = Number(then.pagesAnalyzed);
+    if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 0.1 * Math.max(a, b)) return 'pages';
+    // The stored previous score counts every topic; the card's leaves the
+    // archived ones out.
+    if (archived) return 'topics';
+    return null;
+  }
+  const methodOf = (basis) => moduleEvidence.basisTail(basis) ?? (basis || null);
+  const m1 = methodOf(now.basis);
+  const m2 = methodOf(then.basis);
+  if (m1 && m2 && m1 !== m2) return 'method';
+  if (now.pageSig && then.pageSig && now.pageSig !== then.pageSig) return 'pages';
+  return null;
+}
+
 async function moduleChanges(projectId, modules, evidenceByModule) {
   const rows = await db.rows(
     `select id, module_key, score, score_basis, created_at, finished_at
@@ -2532,26 +3144,47 @@ async function moduleChanges(projectId, modules, evidenceByModule) {
       limit 60`,
     [projectId, CHANGE_MODULES],
   );
-  const out = new Map();
+  // Each module's current run and the one it is compared with.
+  const pairs = [];
   for (const key of CHANGE_MODULES) {
     const card = modules.find((m) => m.key === key);
     const terminal = evidenceByModule.get(key)?.terminal;
     if (!card || !Number.isFinite(card.score) || !terminal) continue;
+    // A Hub and Spoke card read from an analysis saved after its last run is
+    // compared with that run (freshHubSpokeTerminal keeps the run's id).
+    const fromAnalysis = Boolean(terminal.analysisFacts);
     const at = Date.parse(terminal.created_at || terminal.finished_at || '');
-    let prev = rows.find((r) => r.module_key === key && r.id !== terminal.id
+    const prev = rows.find((r) => r.module_key === key && (fromAnalysis || r.id !== terminal.id)
       && (!Number.isFinite(at) || Date.parse(r.created_at) < at));
-    if (!prev) continue;
+    if (prev) pairs.push({ key, card, terminal, prev });
+  }
+  if (!pairs.length) return new Map();
+  const facts = await moduleRunFacts(pairs.flatMap((p) => [p.terminal.analysisFacts ? null : p.terminal.id, p.prev.id]));
+
+  const out = new Map();
+  for (const { key, card, terminal } of pairs) {
+    let { prev } = pairs.find((p) => p.key === key);
     // The card's Agent Readiness score is re-scored on read with the current
     // formula; the previous run is too, so the two are compared like for like.
     // One it cannot re-score keeps its old basis and reads as a method change.
     if (key === 'agent_readiness') [prev] = await moduleEvidence.rescoreAgentRuns([prev]);
     const change = changeOf(card.score, Number(prev.score), prev.finished_at || prev.created_at);
     if (!change) continue;
-    const basisNow = terminal.score_basis || card.scoreBasis || null;
-    if (basisNow && prev.score_basis && basisNow !== prev.score_basis) {
+    const now = key === 'hub_spoke'
+      ? hubSpokeFactsOf(terminal, facts)
+      : { ...(facts.get(String(terminal.id)) || {}), basis: terminal.score_basis || card.scoreBasis || null };
+    const then = { ...(facts.get(String(prev.id)) || {}), basis: prev.score_basis || null };
+    const why = comparability(key, now, then, { archived: Number(terminal.archivedClusterCount) || 0 });
+    if (why) {
       change.direction = null;
-      change.methodChanged = true;
-      change.note = 'Scoring method updated since the previous run, so the two are not compared';
+      change.notComparable = why;
+      if (why === 'method') change.methodChanged = true;
+      change.note = NOT_COMPARED[why];
+    } else if (key === 'hub_spoke' && Math.abs(change.delta) <= HUB_SPOKE_NOISE) {
+      // Within what two runs on one unchanged crawl differ by.
+      change.direction = 'same';
+      change.withinNoise = true;
+      change.note = `A move of ${HUB_SPOKE_NOISE} points or less is within run-to-run variation`;
     }
     out.set(key, change);
   }
@@ -2665,7 +3298,15 @@ async function buildOverviewCore({ access }) {
     recentCrawlRuns(projectRow.id),
   ]);
 
-  const latestTerminal = crawlRuns.find((r) => ['completed', 'stopped'].includes(r.status));
+  // The crawl the Tech Audit card is scored from (scoredCrawl: a newer stopped
+  // crawl does not displace a complete one, TA-14).
+  const latestTerminal = scoredCrawl(crawlRuns);
+  // The same crawl scored with the project's hidden checks counted, for the
+  // card's counter-figure (TA-3). Only when something is hidden.
+  const hiddenIds = hiddenChecks.hiddenRuleIds(project);
+  const withHiddenScore = latestTerminal && hiddenIds.length
+    ? techScoreWithHidden(latestTerminal).catch(() => null)
+    : Promise.resolve(null);
   // The previous crawl's figures feed only the trend arrow (technicalChange).
   // Started now, beside the latest crawl's, rather than serially after it;
   // crawlHealthWithin never rejects.
@@ -2702,9 +3343,10 @@ async function buildOverviewCore({ access }) {
   }
 
   // Hub and Spoke follows the analysis Content Architect shows (see
-  // freshHubSpokeTerminal), unless a run is in flight.
+  // freshHubSpokeTerminal) — while a run is in flight too, since the card keeps
+  // its last result then (hubSpokeInFlightCard, HS-03).
   const hubSpokeEntry = evidenceByModule.get('hub_spoke');
-  if (!hubSpokeEntry?.inFlight) {
+  {
     const fresh = await freshHubSpokeTerminal(projectRow.id, hubSpokeEntry?.terminal || null).catch((e) => {
       console.error('[projects.overview.hubSpokeFresh]', e.message);
       return hubSpokeEntry?.terminal || null;
@@ -2746,15 +3388,34 @@ async function buildOverviewCore({ access }) {
   const techCard = withHiddenChecks(
     technicalCard(crawlRuns, findings, crawlCounts?.pages ?? null, internalHtmlPages, [], affectedPageCounts, crawlCounts?.probes || 0),
     project.hiddenChecks,
+    { scoreWithHidden: await withHiddenScore },
   );
   const modules = [
     healthPending ? healthPendingCard(techCard) : techCard,
     ...MODULES.slice(1).map((module) => {
       const entry = evidenceByModule.get(module.key);
+      if (module.key === 'hub_spoke') {
+        const kept = hubSpokeInFlightCard(module, entry);
+        if (kept) return kept;
+      }
       if (entry && (entry.terminal || entry.inFlight)) return evidenceCard(module, entry);
       return module.runnable ? evidenceCard(module, null) : pendingCard(module);
     }),
   ];
+
+  // Hub and Spoke: what the score covers, the formula it was made with, and
+  // the archived topics' counter-figure (withHubSpokeEvidence).
+  const hubIndex = modules.findIndex((m) => m.key === 'hub_spoke');
+  const hubTerminal = evidenceByModule.get('hub_spoke')?.terminal || null;
+  if (hubIndex >= 0 && hubTerminal && modules[hubIndex].scored) {
+    const runFacts = hubTerminal.analysisFacts
+      ? new Map()
+      : await moduleRunFacts([hubTerminal.id]).catch((e) => {
+        console.error('[projects.overview.hubSpokeFacts]', e.message);
+        return new Map();
+      });
+    modules[hubIndex] = withHubSpokeEvidence(modules[hubIndex], hubTerminal, hubSpokeFactsOf(hubTerminal, runFacts));
+  }
 
   // The SEO & GEO card also shows its two sides — SEO (search) and GEO (AI
   // answers) — averaged over the same pages its headline averages. Only for a
@@ -2767,6 +3428,14 @@ async function buildOverviewCore({ access }) {
       return null;
     });
     if (sides) modules[seoGeoIndex] = { ...modules[seoGeoIndex], sideScores: sides };
+  }
+
+  // SEO & GEO and Agent Readiness: what the figure covers and when, and
+  // `blocked` when the site refused the audit (withPerPageEvidence).
+  for (const key of ['seo_geo', 'agent_readiness']) {
+    const i = modules.findIndex((m) => m.key === key);
+    const entry = evidenceByModule.get(key);
+    if (i >= 0 && entry?.terminal && !entry.inFlight) modules[i] = withPerPageEvidence(modules[i], entry.terminal);
   }
 
   // Competitor Research and AI Visibility are shown as percentages, not as
@@ -2785,13 +3454,28 @@ async function buildOverviewCore({ access }) {
     // out results that describe the project's previous site (UX-108).
     if (aivTerminal.profileStale) modules[aivIndex].profileStale = aivTerminal.profileStale;
   }
+  // Its window, answers and engines on the card, and a failed run's real
+  // cause when setup wrote no questions (withAiVisibilityEvidence).
+  const aivEvidenceEntry = evidenceByModule.get('ai_visibility_lite');
+  if (aivIndex >= 0 && aivEvidenceEntry?.terminal && !aivEvidenceEntry.inFlight) {
+    modules[aivIndex] = withAiVisibilityEvidence(modules[aivIndex], aivEvidenceEntry.terminal);
+  }
   const compIndex = modules.findIndex((m) => m.key === 'competitor');
   const compEntry = evidenceByModule.get('competitor');
-  if (compIndex >= 0 && compEntry?.terminal?.id && !compEntry.inFlight && modules[compIndex].scored) {
-    const metric = await competitorRunMetric(compEntry.terminal.id).catch((e) => {
+  if (compIndex >= 0 && compEntry?.terminal?.id && !compEntry.inFlight
+    && (modules[compIndex].scored || compEntry.terminal.status === 'completed')) {
+    const domains = await competitorRunDomains(compEntry.terminal.id).catch((e) => {
       console.error('[projects.overview.competitorMetric]', e.message);
       return null;
     });
+    const metric = domains ? competitorMetric(domains) : null;
+    // "vs 3 competitors · 15 Oct": who the figure is measured against, and when.
+    const rivals = (domains || []).filter((d) => !d.isClient).length;
+    const day = evidenceDay(compEntry.terminal.finished_at || compEntry.terminal.created_at);
+    const compEvidence = rivals
+      ? [`vs ${rivals} competitor${rivals === 1 ? '' : 's'}`, day].filter(Boolean).join(' · ')
+      : null;
+    if (compEvidence) modules[compIndex] = { ...modules[compIndex], evidenceLine: compEvidence };
     if (metric?.tag === 'Not measured') {
       // No traffic figure for the client or every rival: the stored run score
       // (a 100 "Leading" over a rival read as 0) is not a measurement.
@@ -2824,7 +3508,15 @@ async function buildOverviewCore({ access }) {
       console.error('[projects.overview.competitorFromTool]', e.message);
       return null;
     });
-    if (fromTool) modules[competitorIndex] = { ...modules[competitorIndex], ...fromTool };
+    if (fromTool) {
+      const rivals = Number(fromTool.evidence?.competitorCount) || 0;
+      const day = evidenceDay(fromTool.updatedAt);
+      modules[competitorIndex] = {
+        ...modules[competitorIndex],
+        ...fromTool,
+        evidenceLine: rivals ? [`vs ${rivals} competitor${rivals === 1 ? '' : 's'}`, day].filter(Boolean).join(' · ') : null,
+      };
+    }
   }
 
   // UX-221: the card and the Competitor Analysis page must not give two ranks
@@ -2851,6 +3543,9 @@ async function buildOverviewCore({ access }) {
   if (competitorAt >= 0 && !competitorEntry?.inFlight
     && modules[competitorAt].source !== 'competitor_analysis_tool'
     && !(project.competitors || []).length && !(project.proposedCompetitors || []).length) {
+    // The automatic find already ran and found nothing (Semrush refused, or
+    // no candidate): "let AI find them" would offer what just failed (CR-16).
+    const findFailed = discoveryFailure(competitorEntry?.terminal);
     modules[competitorAt] = {
       ...modules[competitorAt],
       status: 'needs_setup',
@@ -2858,9 +3553,18 @@ async function buildOverviewCore({ access }) {
       score: null,
       evidence: null,
       partial: false,
+      // The last rival removed: the old percentage goes with it (CR-14).
+      metric: null,
+      evidenceLine: null,
+      competitorListDiffers: undefined,
+      comparisonNote: undefined,
       headline: 'Add a competitor to start',
-      detail: 'Pick the sites to compare against, or let AI find them. The comparison runs on its own '
-        + 'as soon as one is added.',
+      detail: findFailed
+        ? `The automatic search for competitors ran and failed: ${findFailed} Pick the sites to compare `
+          + 'against by hand; the comparison runs on its own as soon as one is added.'
+        : 'Pick the sites to compare against, or let AI find them. The comparison runs on its own '
+          + 'as soon as one is added.',
+      ...(findFailed ? { discoveryFailed: findFailed } : {}),
       setupLink: '/projects#competitors',
       setupLabel: 'Add competitor',
     };
@@ -2873,6 +3577,13 @@ async function buildOverviewCore({ access }) {
     modules[competitorAt] = withCompetitorReview(
       modules[competitorAt], project.competitors || [], project.proposedCompetitors || [],
     );
+  }
+
+  // Competitor Research is market context, not a grade (CR-11): the card
+  // carries its percentage (`metric`) and no 0-100 score, so nothing reads the
+  // run's stored, capped number as one.
+  if (competitorAt >= 0 && modules[competitorAt].score !== null && modules[competitorAt].score !== undefined) {
+    modules[competitorAt] = { ...modules[competitorAt], scored: false, score: null, scoreMax: null };
   }
 
   // D7: how each quality score moved since the previous measurement.
@@ -2929,12 +3640,26 @@ module.exports = {
   recentCrawlRuns,
   findingsForRun,
   findingInstancesForRun,
+  // The fix list's per-rule totals, uncapped (insights/findingIndex.js).
+  findingRuleTotalsForRun,
   internalPageCount,
   internalCounts,
   seoGeoSideScores,
+  withPerPageEvidence,
+  withAiVisibilityEvidence,
+  aivEvidenceLine,
   internalHtmlPageCount,
   technicalCard,
+  scoredCrawl,
+  previousTerminalCrawl,
   withHiddenChecks,
+  techScoreWithHidden,
+  withHubSpokeEvidence,
+  hubSpokeInFlightCard,
+  hubSpokeMethodVersion,
+  comparability,
+  moduleChanges,
+  discoveryFailure,
   siteHealth,
   siteLevelLoss,
   competitorListDrift,

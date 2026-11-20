@@ -4,8 +4,9 @@
 //
 // Beta Bionics: the Overview card said "2nd of 4" against the project's rivals
 // while the Competitor Analysis page said "#4 of 4" against its own list. When
-// the sets differ the card withholds its rank and says so. DB and the tool's
-// store are stubbed.
+// the sets differ the card keeps the run's figure and says what each screen
+// compares (CR-3). The page's set is the snapshot it shows, host-normalised,
+// not the tool's saved list (CR-1). DB and the tool's store are stubbed.
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -22,22 +23,22 @@ const runCard = {
 };
 const drift = { pageCompetitors: ['tandemdiabetes.com'], projectCompetitors: ['ccsmed.com'], note: 'The Competitor Analysis page compares a different list (tandemdiabetes.com)' };
 
-test('a project-run card hides its % (not just its rank) while the lists differ', () => {
-  const card = withCompetitorDrift(runCard, drift);
-  assert.strictEqual(card.metric.value, null);
-  assert.strictEqual(card.metric.display, '—');
-  assert.strictEqual(card.metric.rank, null);
-  assert.strictEqual(card.metric.withheld, true);
-  assert.doesNotMatch(`${card.headline} ${card.detail}`, /30%|9,874/);
+test('a project-run card keeps its figure while the lists differ, and says what each screen compares', () => {
+  const card = withCompetitorDrift({ ...runCard, evidenceLine: 'vs 3 competitors · 9 Oct' }, drift);
+  // CR-3: the run's figure, not "—".
+  assert.strictEqual(card.metric.display, '30%');
+  assert.strictEqual(card.metric.value, 30);
+  assert.strictEqual(card.metric.rank, '2nd of 4 tracked');
+  assert.notStrictEqual(card.metric.withheld, true);
+  assert.strictEqual(card.headline, runCard.headline);
+  assert.strictEqual(card.comparisonNote, drift.note);
+  assert.strictEqual(card.evidenceLine, 'vs 3 competitors · 9 Oct · the Competitor Analysis page compares other rivals');
   assert.match(card.detail, /Use the project’s competitors/);
 });
 
-test('the executive Market chip shows no % for a withheld card, and the real % otherwise', () => {
+test('the executive Market chip shows the run’s % whether or not the page compares other rivals', () => {
   const market = (mods) => executive.buildExecutiveSummary({ overview: { modules: mods }, backlog: null }).market;
-  const withheld = market([withCompetitorDrift(runCard, drift)]);
-  assert.ok(withheld.every((m) => !/30%/.test(`${m.display} ${m.unit}`)));
-  const chip = withheld.find((m) => m.key === 'competitor');
-  assert.ok(chip && chip.display === '—' && /lists differ/.test(chip.unit));
+  assert.strictEqual(market([withCompetitorDrift(runCard, drift)]).find((m) => m.key === 'competitor').display, '30%');
   assert.strictEqual(market([runCard]).find((m) => m.key === 'competitor').display, '30%');
 });
 
@@ -68,20 +69,27 @@ const project = {
   competitors: [{ host: 't1dnutritionist.com' }, { host: 'ccsmed.com' }],
 };
 
-function stub(t, toolCompetitors, runRivals) {
+// `snapshotRivals` are the rivals in the snapshot the page shows (null: no
+// snapshot); `toolList` the tool client's saved list, which the comparison no
+// longer reads.
+function stub(t, snapshotRivals, runRivals, { toolList = snapshotRivals || [], capturedAt = '2026-10-09T15:40:00Z' } = {}) {
   t.mock.method(caStore, 'getClients', async () => [
-    { id: 'c1', domain: 'betabionics.com', competitors: toolCompetitors.map((domain) => ({ domain })) },
+    { id: 'c1', domain: 'betabionics.com', competitors: toolList.map((domain) => ({ domain })) },
   ]);
+  t.mock.method(caStore, 'getSnapshot', async () => (snapshotRivals === null ? null : {
+    capturedAt,
+    domains: [{ domain: 'betabionics.com', isClient: true }, ...snapshotRivals.map((domain) => ({ domain, isClient: false }))],
+  }));
   t.mock.method(db, 'maybeOne', async () => ({
     domains: [{ domain: 'betabionics.com', isClient: true }, ...runRivals.map((domain) => ({ domain, isClient: false }))],
   }));
 }
 
-test('a project run measured against a different set than the page is flagged', async (t) => {
+test('a project run measured against a different set than the page shows is flagged', async (t) => {
   stub(t, ['tandemdiabetes.com', 'insulet.com'], ['t1dnutritionist.com', 'ccsmed.com']);
-  const drift = await competitorListDrift(project, { source: 'project_run' }, 'run-1');
-  assert.deepStrictEqual(drift.pageCompetitors, ['tandemdiabetes.com', 'insulet.com']);
-  assert.match(drift.note, /different list \(tandemdiabetes\.com, insulet\.com\)/);
+  const found = await competitorListDrift(project, { source: 'project_run' }, 'run-1');
+  assert.deepStrictEqual(found.pageCompetitors, ['tandemdiabetes.com', 'insulet.com']);
+  assert.match(found.note, /run against t1dnutritionist\.com, ccsmed\.com; the Competitor Analysis page compares tandemdiabetes\.com, insulet\.com \(run of 9 Oct\)/);
 });
 
 test('the same set (ignoring www and order) is not flagged', async (t) => {
@@ -89,8 +97,45 @@ test('the same set (ignoring www and order) is not flagged', async (t) => {
   assert.strictEqual(await competitorListDrift(project, { source: 'project_run' }, 'run-1'), null);
 });
 
+test('CR-1: the page’s snapshot matches the run, so stale and duplicate list entries do not flag it', async (t) => {
+  // Gentle Dental: run and page both measured aspendental.com in one snapshot;
+  // the saved list also held www.aspendental.com and another client's site.
+  stub(t, ['aspendental.com'], ['aspendental.com'], {
+    toolList: ['www.aspendental.com', 'aspendental.com', 'www.brushandfloss.com'],
+  });
+  assert.strictEqual(await competitorListDrift(project, { source: 'project_run' }, 'run-1'), null);
+});
+
+test('a page with no snapshot has no figure to disagree with', async (t) => {
+  stub(t, null, ['ccsmed.com'], { toolList: ['tandemdiabetes.com'] });
+  assert.strictEqual(await competitorListDrift(project, { source: 'project_run' }, 'run-1'), null);
+});
+
 test('a card read from the tool is flagged when the project lists other rivals', async (t) => {
   stub(t, ['tandemdiabetes.com'], []);
-  const drift = await competitorListDrift(project, { source: 'competitor_analysis_tool' }, null);
-  assert.match(drift.note, /not this project's competitors/);
+  const found = await competitorListDrift(project, { source: 'competitor_analysis_tool' }, null);
+  assert.match(found.note, /not this project's competitors/);
+});
+
+test('CR-16: a failed automatic search is named, not offered again', () => {
+  const { discoveryFailure } = require('../overview');
+  assert.strictEqual(discoveryFailure({ status: 'insufficient_data', note: 'Auto-discovery found no competitors: Semrush answered 403 ' }),
+    'Semrush answered 403.');
+  assert.match(discoveryFailure({ status: 'insufficient_data', note: 'Auto-discovery found no competitor candidates for this site. Add them manually instead. ' }),
+    /no competitor candidates/);
+  assert.strictEqual(discoveryFailure({ status: 'completed', note: 'Auto-discovery found no competitors: x' }), null);
+  assert.strictEqual(discoveryFailure(null), null);
+});
+
+test('the tool’s list takes a site once, with or without www (CR-1)', async (t) => {
+  let call = null;
+  t.mock.method(db, 'maybeOne', async (sql, params) => {
+    if (/^\s*update competitor_analysis_clients/.test(sql)) { call = { sql, params }; return null; }
+    return { data: { id: 'c1', competitors: [{ id: 'comp_1', domain: 'aspendental.com' }] } };
+  });
+  const existing = await caStore.addCompetitor('c1', { domain: 'https://www.AspenDental.com/' });
+  assert.strictEqual(existing.id, 'comp_1', 'the entry already listed comes back; nothing is appended');
+  assert.match(call.sql, /and not exists/);
+  assert.strictEqual(call.params[3], 'aspendental.com');
+  assert.strictEqual(caStore.hostKey('WWW.ccsmed.com/path'), 'ccsmed.com');
 });

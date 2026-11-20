@@ -30,6 +30,15 @@ function EyeIcon({ size = 14 }) {
   );
 }
 
+// The optional one-line reason asked for when a check is hidden or a topic
+// archived (TA-3, HS-11): sent as `reason`, shown in the hidden list.
+export const REASON_MAX = 200;
+export const reasonInputStyle = {
+  width: '100%', boxSizing: 'border-box', height: 34, padding: '0 10px',
+  fontFamily: 'var(--font-sans)', fontSize: 13, color: 'var(--text)',
+  background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 8,
+};
+
 const quietButton = (disabled) => ({
   display: 'inline-flex', alignItems: 'center', gap: 6, height: 32, padding: '0 12px',
   fontFamily: 'var(--font-sans)', fontSize: 12.5, fontWeight: 500, whiteSpace: 'nowrap',
@@ -42,12 +51,15 @@ const quietButton = (disabled) => ({
  * @param {object}   props
  * @param {string}   props.title    the check's name, for the confirm
  * @param {boolean}  props.canHide  whether this reader may hide checks
- * @param {Function} props.onHide   () => Promise; the confirm closes when it settles
+ * @param {Function} props.onHide   (reason) => Promise; the confirm closes when it settles.
+ *                                  `reason` is the optional line typed, or null.
  * @param {boolean} [props.busy]
  */
 export function HideCheckButton({ title, canHide, onHide, busy = false, style }) {
   const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState('');
   const disabled = !canHide || busy;
+  const close = () => { setOpen(false); setReason(''); };
   return (
     <>
       {/* The tooltip sits on a wrapper: a disabled button fires no pointer events. */}
@@ -65,15 +77,15 @@ export function HideCheckButton({ title, canHide, onHide, busy = false, style })
       </span>
       <Modal
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
         title="Hide this check?"
         size="sm"
         footer={(
           <>
-            <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
+            <Button variant="ghost" onClick={close}>Cancel</Button>
             <Button
               variant="primary"
-              onClick={() => { setOpen(false); onHide?.(); }}
+              onClick={() => { const why = reason.trim() || null; close(); onHide?.(why); }}
             >
               Hide check
             </Button>
@@ -83,6 +95,17 @@ export function HideCheckButton({ title, canHide, onHide, busy = false, style })
         <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55, color: 'var(--text-2)' }}>
           {hideConfirmText(title)}
         </p>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 12, fontSize: 12, color: 'var(--text-2)' }}>
+          Reason (optional)
+          <input
+            type="text"
+            value={reason}
+            maxLength={REASON_MAX}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="e.g. Bot-protection 403s, not real broken links"
+            style={reasonInputStyle}
+          />
+        </label>
       </Modal>
     </>
   );
@@ -118,8 +141,10 @@ export function UnhideCheckButton({ title, canHide, onUnhide, busy = false, styl
  * @param {boolean}  props.canHide
  * @param {Function} props.onRestore (ruleId) => void
  * @param {Set}     [props.busy]     rule ids with a request in flight
+ * @param {string}  [props.note]     the card's adjustment note, e.g. "2 checks
+ *                                   hidden (+11 points; 71 with them)"
  */
-export function HiddenChecksList({ rows, canHide, onRestore, busy = new Set() }) {
+export function HiddenChecksList({ rows, canHide, onRestore, busy = new Set(), note = null }) {
   if (!rows.length) {
     return (
       <span style={{ fontSize: 13.5, color: 'var(--text-3)' }}>
@@ -129,6 +154,10 @@ export function HiddenChecksList({ rows, canHide, onRestore, busy = new Set() })
   }
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      {/* What hiding them did to the score, so the lift is never silent. */}
+      {note && (
+        <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--viz-warn)', lineHeight: 1.5 }}>{note}</span>
+      )}
       <span style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
         These checks are hidden for this client on every crawl. They cost no points and are left out
         of every count, the fix list and the downloads. Restore one to count it again.

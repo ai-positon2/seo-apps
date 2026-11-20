@@ -221,3 +221,83 @@ test('a report the page marked "not re-checked" keeps the score it was shown wit
   };
   assert.equal(rescoreStoredReport(shown), shown);
 });
+
+// ── Stored reports under retired rules (AR-1, AR-3, AR-7) ───────────────────
+
+const { markOlderRules, robotsRefusal, OLD_AIBOTS_FAIL } = require('../agentReadinessScore');
+const withOldAibots = (passing) => http(passing).map((c) => (c.id === 'aibots' ? { ...c, tech: OLD_AIBOTS_FAIL } : c));
+
+test('quick wins never count a check not re-checked', () => {
+  const checks = http(['robots', 'sitemap']).map((c) => (c.id === 'aibots' ? { ...c, status: 'fail', olderRule: true } : c));
+  const result = quickWinProjection({ httpChecks: checks });
+  assert.equal(result.quickWinCount, 2, 'linkheaders and contentsignals, not the AI bot rules');
+});
+
+test('the old AI bot rule and the old WebMCP rule are marked, the interim rule re-read', () => {
+  const { checks, olderRules, changed } = markOlderRules([
+    ...withOldAibots(['robots']).filter((c) => c.id !== 'webmcp'),
+    { id: 'webmcp', status: 'fail', tech: 'WebMCP requires browser-side evaluation of navigator.modelContext (not detectable via HTTP)' },
+  ]);
+  assert.equal(changed, true);
+  assert.deepEqual(olderRules, ['aibots', 'webmcp']);
+  assert.ok(checks.filter((c) => olderRules.includes(c.id)).every((c) => c.olderRule && c.status === 'info'));
+  const interim = markOlderRules([{ id: 'robots', status: 'pass' },
+    { id: 'aibots', status: 'fail', tech: 'No AI-specific bot rules found in robots.txt, and the general rules do not let every crawler in' }]);
+  assert.equal(interim.checks[1].blocking, true);
+  assert.deepEqual(interim.olderRules, []);
+  const fresh = http(['robots']);
+  assert.equal(markOlderRules(fresh).checks, fresh, 'a current report is untouched');
+});
+
+test('a refused robots.txt is read from its stored text: 401, 403, 429 or no response', () => {
+  const robots = (tech) => [{ id: 'robots', status: 'fail', tech }];
+  assert.equal(robotsRefusal(robots('robots.txt returned 429')), 'HTTP 429');
+  assert.equal(robotsRefusal(robots('robots.txt returned no response')), 'no response');
+  assert.equal(robotsRefusal(robots('robots.txt returned 404')), null);
+  assert.equal(robotsRefusal(robots('robots.txt returned 200')), null, 'a wrong Content-Type is no refusal');
+  assert.equal(robotsRefusal([{ id: 'robots', status: 'pass', tech: 'Valid robots.txt returned (200, text/plain)' }]), null);
+});
+
+test('a stored report with a refused robots.txt is blocked: no score, no quick wins', () => {
+  const stored = {
+    site: { url: '8x8.com', score: 11, level: 'Level 0 — Not started', quickWinScore: 68, quickWinCount: 3 },
+    cats: [{ id: 'Discoverability', score: 0 }],
+    checks: http(['linkheaders']).map((c) => (c.id === 'robots' ? { ...c, tech: 'robots.txt returned 429' } : c)),
+    onPageChecks: [{ id: 'js_rendering', status: 'pass', maxScore: 8, score: 8 }],
+    cmoBrief: { headline: 'locked out' },
+  };
+  const out = rescoreStoredReport(stored);
+  assert.equal(out.site.score, null);
+  assert.equal(out.site.level, 'Blocked — not measured');
+  assert.equal(out.site.quickWinScore, null);
+  assert.equal(out.cmoBrief, null);
+  assert.ok(out.blocked);
+  assert.equal(rescoreStoredReport(out), out);
+  // A report written under v5 keeps today's rule: the page decides.
+  const current = { ...stored, site: { ...stored.site, scoring: { corePoints: 70 } } };
+  assert.notEqual(rescoreStoredReport(current).site.score, null);
+});
+
+test('server and client agree on a stored report: score, level, quick wins and the points not re-checked', async () => {
+  const path = require('node:path');
+  const { pathToFileURL } = require('node:url');
+  const client = await import(pathToFileURL(path.join(__dirname, '../../../client/src/lib/agentReadinessReport.js')).href);
+  const reports = [
+    { site: { score: 54 }, checks: withOldAibots(['robots', 'sitemap']), onPageChecks: [onPage('form_labels', false, 10)] },
+    { site: { score: 30 }, checks: withOldAibots(['robots']).map((c) => (c.id === 'webmcp' ? { ...c, tech: 'not detectable via HTTP' } : c)) },
+    { site: { score: 40 }, checks: withOldAibots(['sitemap', 'mcp']), onPageChecks: [{ id: 'captcha', status: 'fail', maxScore: 8, score: 4, effort: 'quick' }] },
+  ];
+  for (const report of reports) {
+    const server = rescoreStoredReport(report);
+    const page = client.reconcileStoredReport(report);
+    assert.equal(page.site.score, server.site.score);
+    assert.equal(page.site.level, server.site.level);
+    assert.equal(page.site.quickWinScore, server.site.quickWinScore);
+    assert.equal(page.site.quickWinCount, server.site.quickWinCount);
+    assert.deepEqual(page.olderRules, server.olderRules);
+    assert.equal(page.olderRulesPoints, server.olderRulesPoints);
+    // The page leaves a report the server reconciled as it is.
+    assert.equal(client.reconcileStoredReport(server), server);
+  }
+  for (const s of [0, 39, 40, 59, 60, 79, 80, 89, 90, 100]) assert.equal(client.levelFromScore(s), levelFromScore(s));
+});

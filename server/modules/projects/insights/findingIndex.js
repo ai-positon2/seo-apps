@@ -26,6 +26,8 @@
 const overview = require('../overview');
 const moduleEvidence = require('../moduleEvidence');
 const db = require('../../../services/db');
+const { currentSeverity } = require('../../crawlScope/currentSeverity');
+const { tierOf } = require('../../../checks/agentReadinessScore');
 
 const MODULE_LABEL = new Map(overview.MODULES.map((m) => [m.key, m.label]));
 
@@ -86,6 +88,11 @@ function scopeFor(pageCount, crawledCount) {
 function item(fields) {
   const pages = [...new Set((fields.pages || []).filter(Boolean))];
   const attributed = fields.attribution !== 'aggregate';
+  // A crawl rule carries its true page count from SQL (overview
+  // findingRuleTotalsForRun) beside a sample of its URLs, so the count is not
+  // always the length of the list.
+  const pageCount = !attributed ? null
+    : Number.isFinite(fields.pageCount) ? Math.max(fields.pageCount, pages.length) : pages.length;
   return {
     // Whether this finding lowers a score (true), is listed without costing
     // anything (false), or that is unknown (null). The verdict calls only
@@ -110,7 +117,21 @@ function item(fields) {
     pages: attributed ? pages : [],
     // Null, not the instance count: an unattributed finding does not know which
     // pages it is on, and pretending otherwise is what makes a backlog untrustable.
-    pageCount: attributed ? pages.length : null,
+    // For a crawl rule: SCORED pages only. URLs that refused us, error pages and
+    // redirects are not pages anyone can fix the finding on (OV-4).
+    pageCount,
+    // Where a crawl rule sits: 'scored' (on pages the score is the average of),
+    // 'site' (site-wide, charged once) or 'unscored' (only on URLs we could not
+    // score: error pages, redirects, files, refusals). Null for other modules.
+    reach: fields.reach || null,
+    // Every URL the rule was found on, scored or not (crawl rules only).
+    urlCount: Number.isFinite(fields.urlCount) ? fields.urlCount : null,
+    // A sample of the URLs we could not score, so an off-page item can be opened.
+    unscoredUrls: Array.isArray(fields.unscoredUrls) ? fields.unscoredUrls : null,
+    // Our own limit, not the client's defect: the crawler blocked or
+    // rate-limited, URLs that only refused us, a crawl budget reached. Never a
+    // fix and never critical (backlog lists them apart).
+    ourLimit: Boolean(fields.ourLimit),
     // Occurrences, not pages. A page can skip a heading level three times; the
     // crawl records three instances and one page. These are different numbers and
     // neither substitutes for the other.
@@ -123,8 +144,10 @@ function item(fields) {
     // what we can act on, so both travel and the UI says "15 of 39 named".
     // An adapter that walked every instance and took its URL sets this false —
     // there, instances exceeding pages is normal and means nothing is missing.
-    pagesPartial: attributed && Boolean(fields.pagesPartial),
-    scope: attributed ? scopeFor(pages.length, fields.crawledCount) : null,
+    pagesPartial: attributed && Boolean(fields.pagesPartial || pageCount > pages.length),
+    // Off-page and site-wide items have no page spread to classify.
+    scope: !attributed ? null
+      : fields.scope !== undefined ? fields.scope : scopeFor(pageCount, fields.crawledCount),
     detectedValue: fields.detectedValue || null,
     recommendedValue: fields.recommendedValue || null,
     recommendation: fields.recommendation || null,
@@ -157,14 +180,69 @@ function item(fields) {
 // (overview.costingRules), so a crawl too large to add up in time leaves every
 // crawl item's costsPoints unknown instead of holding /insights and
 // /executive-summary for a minute while the browser gives up at thirty seconds.
+// Severities that cost Site Health points (overview HEALTH_WEIGHTS: error 40,
+// warning 10, notice 0). A notice is listed and costs nothing, so it is never
+// "costs points", whatever the costing rows hold (OV-2).
+const COSTING_SEVERITIES = new Set(['error', 'warning']);
+
+// Our own limits, never the client's defect (OV-4, TA-4, XM-8): the crawler
+// blocked or rate-limited, and a crawl budget reached first. Refused URLs are
+// told apart by their counts below (every URL of the rule refused us).
+const OUR_LIMIT_RULES = new Set(['crawl-blocked']);
+const BUDGET_TEXT = /fitted within the crawl budget|reached its page budget|past the (crawl'?s )?page budget/i;
+
+/** Per-rule totals from a run's instance list: the pre-0023 (and fallback) path. */
+function totalsFromInstances(instances, costing) {
+  const byRule = new Map();
+  for (const inst of instances || []) {
+    const ruleId = normalizeRuleId(inst.ruleId);
+    if (!ruleId) continue;
+    if (!byRule.has(ruleId)) byRule.set(ruleId, { ...inst, ruleId, instances: 0, urlSet: new Set(), refusedSet: new Set() });
+    const bucket = byRule.get(ruleId);
+    bucket.instances += 1;
+    if (inst.url) bucket.urlSet.add(inst.url);
+    if (inst.url && inst.crawlRefused === true) bucket.refusedSet.add(inst.url);
+  }
+  return [...byRule.values()].map(({ urlSet, refusedSet, ...row }) => {
+    const cost = costing?.get(row.ruleId);
+    const listed = cost?.urlsListed ? [...cost.pages] : null;
+    return {
+      ...row,
+      urls: urlSet.size,
+      refusedUrls: refusedSet.size,
+      // Unknown without the costing rows (null), never guessed from every URL. A
+      // crawl stored before 0023 has none at all (its findings live in the
+      // summary), so it is unknown too rather than "on no scored page".
+      scoredPages: costing && costing.size ? (cost && !cost.siteLevel ? cost.pageCount : 0) : null,
+      siteScoped: cost?.siteLevel === 'site',
+      scoredSample: listed || [],
+      otherSample: [...urlSet],
+    };
+  });
+}
+
+// `meta`, when given, is told whether the costing figures are still being
+// worked out (`costingPending`): read under the dashboard's own wait
+// (overview.costingRules), so a crawl too large to add up in time leaves every
+// crawl item's costsPoints unknown instead of holding /insights and
+// /executive-summary for a minute while the browser gives up at thirty seconds.
+// It is also given `impact`: how much Tech health page-level errors cost, for
+// the verdict's "errors cost N points" (executive.js).
 async function crawlAdapter(crawl, crawledCount, meta = null) {
   if (!crawl) return [];
 
-  const [instances, costingAnswer] = await Promise.all([
-    overview.findingInstancesForRun(crawl.id),
+  const [ruleTotals, costingAnswer, health] = await Promise.all([
+    // Every rule with its true counts, totalled in SQL (OV-3): the instance
+    // list stopped at 50,000 and whole rules fell off a large crawl. A failure
+    // here falls back to that list rather than taking the fix list down.
+    overview.findingRuleTotalsForRun(crawl.id).catch((error) => {
+      console.error('[insights.findingIndex.ruleTotals]', error.message);
+      return null;
+    }),
     // The URL lists ride along only here: the fix list counts pages losing
     // visibility from them, and nothing else on the Overview reads them.
     overview.costingRules(crawl.id, { urls: true }),
+    overview.crawlHealthWithin(crawl.id),
   ]);
   const costing = costingAnswer?.byRule || null;
   if (meta) {
@@ -173,43 +251,84 @@ async function crawlAdapter(crawl, crawledCount, meta = null) {
     // not ready yet: the backlog leaves that count unknown rather than guess.
     meta.costingPagesPending = Boolean(costingAnswer?.urlsPending);
   }
-  const byRule = new Map();
 
-  for (const inst of instances) {
-    const ruleId = normalizeRuleId(inst.ruleId);
-    if (!ruleId) continue;
-    if (!byRule.has(ruleId)) byRule.set(ruleId, { first: inst, urls: new Set(), instances: 0 });
-    const bucket = byRule.get(ruleId);
-    bucket.instances += 1;
-    if (inst.url) bucket.urls.add(inst.url);
+  const rows = ruleTotals && ruleTotals.length
+    ? ruleTotals
+    : totalsFromInstances(await overview.findingInstancesForRun(crawl.id), costing);
+
+  if (meta) {
+    const scoredPages = Number(health?.htmlPages) || 0;
+    const loss = health && !health.unavailable ? health.loss : null;
+    meta.impact = {
+      runId: crawl.id,
+      crawledAt: crawl.finished_at || crawl.created_at || null,
+      scoredPages: health && !health.unavailable ? scoredPages : null,
+      // Points of Site Health lost to page-level errors: the score's own error
+      // share (error_loss summed over pages ÷ scored pages), not a count of rules.
+      errorPoints: loss && scoredPages ? (Number(loss.error_loss) || 0) / scoredPages : null,
+      errorPages: loss ? Number(loss.error_pages) || 0 : null,
+      // The crawler was blocked or rate-limited (a finding the client did not hide).
+      crawlBlocked: rows.some((r) => OUR_LIMIT_RULES.has(normalizeRuleId(r.ruleId))),
+    };
   }
 
-  return [...byRule.entries()].map(([ruleId, bucket]) => item({
-    moduleKey: 'technical',
-    ruleId,
-    costsPoints: costing ? costing.has(ruleId) : undefined,
-    // Listed only for the rules the backlog can count as errors
-    // (overview.costingRules, `urlsListed`): pagesWithCostingErrors is the one
-    // reader. Null otherwise, exactly as for a rule that costs nothing.
-    costingPages: costing?.get(ruleId)?.urlsListed ? [...costing.get(ruleId).pages] : null,
-    title: bucket.first.title,
-    severity: bucket.first.severity,
-    priority: bucket.first.priority,
-    priorityBasis: 'the crawler rule catalog',
-    category: bucket.first.category,
-    pages: [...bucket.urls],
-    instanceCount: bucket.instances,
-    attribution: 'per-instance',
-    crawledCount,
-    detectedValue: bucket.first.detectedValue,
-    recommendedValue: bucket.first.recommendedValue,
-    recommendation: bucket.first.recommendation,
-    detail: bucket.first.detail,
-    description: bucket.first.description,
-    sourceRunId: crawl.id,
-    sourceRunKind: 'crawl',
-    sourceRunAt: crawl.finished_at || null,
-  }));
+  return rows.map((row) => {
+    const ruleId = normalizeRuleId(row.ruleId);
+    if (!ruleId) return null;
+    // Today's catalog grade, like the score (currentSeverity.js), not the one
+    // stored when the crawl was analysed (OV-2).
+    const severity = currentSeverity(ruleId, row.severity);
+    const cost = costing?.get(ruleId) || null;
+    const scoredPages = Number.isFinite(row.scoredPages) ? row.scoredPages : null;
+    const reach = scoredPages === null ? null
+      : scoredPages > 0 ? 'scored'
+        : (row.siteScoped || cost?.siteLevel === 'site') ? 'site' : 'unscored';
+    const text = `${row.title || ''} ${typeof row.detail === 'string' ? row.detail : ''} ${row.description || ''}`;
+    const ourLimit = OUR_LIMIT_RULES.has(ruleId)
+      || BUDGET_TEXT.test(text)
+      // Every URL it names refused our crawler: nothing was learned about them.
+      || (reach !== 'scored' && row.refusedUrls > 0 && row.refusedUrls >= row.urls);
+    const listed = cost?.urlsListed && cost.pages?.size ? [...cost.pages] : null;
+    return item({
+      moduleKey: 'technical',
+      ruleId,
+      // Costs points only when today's grade weighs anything AND the score's
+      // own rows count it (on a scored page, or charged once for the site).
+      costsPoints: !COSTING_SEVERITIES.has(severity) ? false
+        : costing ? costing.has(ruleId) : undefined,
+      // Listed only for the rules the backlog can count as errors
+      // (overview.costingRules, `urlsListed`): pagesWithCostingErrors is the one
+      // reader. Null otherwise, exactly as for a rule that costs nothing.
+      costingPages: listed,
+      title: row.title,
+      severity,
+      priority: row.priority,
+      priorityBasis: 'the crawler rule catalog',
+      category: row.category,
+      // Scored pages only: the costing list where there is one, else a sample.
+      // Unknown reach (no costing rows to tell scored pages apart): every URL,
+      // as before.
+      pages: reach === 'scored' ? (listed || row.scoredSample || [])
+        : reach === null ? (row.otherSample || []) : [],
+      pageCount: reach === null ? (Number.isFinite(row.urls) ? row.urls : undefined) : (scoredPages || 0),
+      reach,
+      urlCount: row.urls,
+      unscoredUrls: reach === 'scored' ? null : (row.otherSample || []).slice(0, 50),
+      ourLimit,
+      scope: reach === 'site' || reach === 'unscored' ? null : undefined,
+      instanceCount: row.instances,
+      attribution: 'per-instance',
+      crawledCount,
+      detectedValue: row.detectedValue,
+      recommendedValue: row.recommendedValue,
+      recommendation: row.recommendation,
+      detail: row.detail,
+      description: row.description,
+      sourceRunId: crawl.id,
+      sourceRunKind: 'crawl',
+      sourceRunAt: crawl.finished_at || null,
+    });
+  }).filter(Boolean);
 }
 
 // ── the three per-page audits ───────────────────────────────────────────────
@@ -218,8 +337,64 @@ async function crawlAdapter(crawl, crawledCount, meta = null) {
 // findings: the rollup caps its example list at 25 URLs, which is right for a
 // card and wrong for a work queue.
 
-async function perPageAdapter(moduleKey, run, crawledCount) {
-  const pageRuns = await moduleEvidence.pageRunsForRun(run.id);
+// An Agent Readiness check stores every failure as `error`. Graded by what the
+// check is worth instead (checks/agentReadinessScore.js tiers, AR-5): core
+// access (AI bot rules, robots.txt, sitemap — 70 of the 100 points) is an
+// error, the other checks any site can do today a warning, emerging standards
+// a notice. Anything stored below error keeps its own grade.
+const AGENT_TIER_SEVERITY = { core: 'error', now: 'warning', future: 'notice' };
+function agentSeverity(ruleId, stored) {
+  if (String(stored || '').toLowerCase() !== 'error') return stored || null;
+  const id = String(ruleId || '').replace(/^agent-/, '');
+  return AGENT_TIER_SEVERITY[tierOf(id)] || 'warning';
+}
+
+// The SEO & GEO checks whose failure caps a page's score (seoGeoChecks
+// BLOCKER_GROUPS: noindex, no title, no H1, thin content…), as stored rule ids.
+let blockerRuleIds = null;
+function seoGeoBlockerRules() {
+  if (!blockerRuleIds) {
+    const { BLOCKER_GROUPS } = require('../../../checks/seoGeoChecks');
+    blockerRuleIds = new Set(BLOCKER_GROUPS.flatMap((g) => g.ids.map((id) => `seogeo-${id}`)));
+  }
+  return blockerRuleIds;
+}
+
+const REFUSED_PAGE = /The site refused our requests(?: \(HTTP (\d{3})\))?/;
+
+// `meta`, when given, is told how many pages were audited and scored, how many
+// carry a blocking cap (SEO & GEO), and how many the site refused — what the
+// verdict sizes "action needed" and "blocked" from (executive.js).
+async function perPageAdapter(moduleKey, run, crawledCount, meta = null) {
+  // With their findings: without them every SEO & GEO and Agent Readiness
+  // item was silently missing from the fix list (OV-1).
+  const pageRuns = await moduleEvidence.pageRunsForRun(run.id, { withFindings: true });
+
+  if (meta && pageRuns.length) {
+    const blockers = moduleKey === 'seo_geo' ? seoGeoBlockerRules() : null;
+    let audited = 0;
+    let capped = 0;
+    let refused = 0;
+    let refusedStatus = null;
+    for (const page of pageRuns) {
+      const refusal = REFUSED_PAGE.exec(String(page.error || ''));
+      if (refusal) {
+        refused += 1;
+        if (!refusedStatus && refusal[1]) refusedStatus = Number(refusal[1]);
+        continue;
+      }
+      if (page.status === 'failed' || !Number.isFinite(Number(page.score)) || page.score === null) continue;
+      audited += 1;
+      if (blockers && (Array.isArray(page.findings) ? page.findings : [])
+        .some((f) => blockers.has(normalizeRuleId(f.ruleId)) && String(f.severity).toLowerCase() === 'error')) capped += 1;
+    }
+    Object.assign(meta, {
+      auditedPages: audited,
+      cappedPages: blockers ? capped : null,
+      refusedPages: refused,
+      refusedStatus,
+    });
+  }
 
   if (!pageRuns.length) {
     // A run stored before per-page reports existed. Its findings are real; their
@@ -262,8 +437,12 @@ async function perPageAdapter(moduleKey, run, crawledCount) {
   return [...byRule.entries()].map(([ruleId, bucket]) => item({
     moduleKey,
     ruleId,
+    // An informational Agent Readiness check (Web Bot Auth weighs 0) costs nothing.
+    costsPoints: moduleKey === 'agent_readiness' && ruleId === 'agent-webbotauth' ? false : undefined,
     title: bucket.first.title,
-    severity: bucket.first.severity,
+    severity: moduleKey === 'agent_readiness'
+      ? agentSeverity(ruleId, bucket.first.severity)
+      : bucket.first.severity,
     category: bucket.first.category,
     pages: [...bucket.urls],
     instanceCount: bucket.instances,
@@ -510,9 +689,11 @@ async function buildFindingIndex({ access }) {
       let moduleStructure = null;
       let moduleKeywords = null;
       let moduleKeywordRecovery = null;
+      let moduleImpact = null;
       if (moduleEvidence.PAGE_MODULE_KEYS.includes(module.key)) {
+        moduleImpact = { runId: run.id, runAt };
         // A failed page check lowers that page's own score.
-        produced = (await perPageAdapter(module.key, run, crawledCount))
+        produced = (await perPageAdapter(module.key, run, crawledCount, moduleImpact))
           .map((it) => (it.costsPoints === null ? { ...it, costsPoints: true } : it));
       } else if (module.key === 'hub_spoke') {
         // Page flags (orphan, thin, buried) are listed; cluster health does not read them.
@@ -538,6 +719,7 @@ async function buildFindingIndex({ access }) {
 
       return {
         produced,
+        impact: moduleImpact ? [module.key, moduleImpact] : null,
         structure: moduleStructure,
         keywords: moduleKeywords,
         keywordRecovery: moduleKeywordRecovery,
@@ -579,8 +761,14 @@ async function buildFindingIndex({ access }) {
     }));
   }
 
+  // How much the findings cost, per quality module: what the verdict sizes
+  // "Action needed" and "blocked" from (executive.js), not a count of rules.
+  const impact = {};
+  if (crawl && crawlMeta.impact) impact.technical = crawlMeta.impact;
+
   for (const result of moduleResults) {
     if (result.produced) items.push(...result.produced);
+    if (result.impact) impact[result.impact[0]] = result.impact[1];
     if (result.structure) structure = result.structure;
     if (result.keywords) {
       keywords = result.keywords;
@@ -612,6 +800,7 @@ async function buildFindingIndex({ access }) {
       // `urlsPending`): only the count of pages losing visibility waits on them.
       costingPagesPending: Boolean(crawlMeta.costingPagesPending),
     } : null,
+    impact,
     structure,
     generatedAt: new Date().toISOString(),
   };
@@ -626,6 +815,8 @@ module.exports = {
   hubSpokeAdapter,
   perPageAdapter,
   crawlAdapter,
+  totalsFromInstances,
+  agentSeverity,
   coverageEntry,
   CRAWL_DEPENDENT,
   TEMPLATE_SHARE,

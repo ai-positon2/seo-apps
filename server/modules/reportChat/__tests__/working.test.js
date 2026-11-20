@@ -142,23 +142,24 @@ test('SEO & GEO: the overall comes from the areas, spelled out', () => {
   assert.match(w.howOverallRelatesToSides, /NOT a blend/);
 });
 
-test('AI Visibility: readings reweight when one is missing', () => {
+// AV-3 / D10a: the named rate on screen, never the retired 0–100 blend — even
+// from an older page that still sends it.
+test('AI Visibility: the working is the named rate, with no blend', () => {
   const w = buildWorking('aivisLite', {
-    score: 40,
-    scoreBreakdown: [
-      { key: 'named', weight: 40, included: true, value: 30 },
-      { key: 'rank', weight: 25, included: true, value: 50 },
-      { key: 'perception', weight: 20, included: false, value: null },
-      { key: 'cited', weight: 15, included: true, value: 20 },
-    ],
+    score: 70.3125,
+    scoreBreakdown: [{ key: 'named', weight: 40, included: true, value: 77 }],
+    namedRate: '77%', named: 46, answersMeasured: 60, range95: { low: 65, high: 86, margin: 11 },
+    usualPositionWhenNamed: null, howWarmlyDescribed: '69/100', citedRate: '5%',
   });
-  const named = w.readings.find((r) => r.reading === 'named');
-  assert.equal(named.effectiveWeight, 0.5); // 40 ÷ 80
-  assert.equal(named.contribution, 15);
-  assert.equal(w.readings.find((r) => r.reading === 'perception').contribution, 0);
+  assert.equal(w.namedRate, '77%');
+  assert.equal(w.calculation, '46 ÷ 60 = 76.7%, shown as 77%');
+  assert.equal(w.score, undefined);
+  assert.equal(w.readings, undefined);
+  assert.ok(!/70\.3/.test(JSON.stringify(w)));
+  assert.match(w.note, /no 0–100 visibility score/);
 });
 
-test('Competitor: ratio, cap and rank from the domains', () => {
+test('Competitor: ratio and rank from the domains, uncapped', () => {
   const w = buildWorking('comp', {
     trafficScore: { score: 50 },
     domains: [
@@ -170,7 +171,10 @@ test('Competitor: ratio, cap and rank from the domains', () => {
   assert.equal(w.ratio, 0.5);
   assert.equal(w.rank, 2);
   assert.equal(w.of, 3);
-  assert.match(w.calculation, /5000 ÷ 10000 × 100\)\) = min\(100, round\(50\)\) = 50/);
+  assert.equal(w.calculation, '5000 ÷ 10000 × 100 = 50%, shown as 50% (not capped)');
+  assert.equal(w.score, undefined, 'no capped 0–100 score (CR-4)');
+  assert.equal(w.marketPosition, '50%');
+  assert.deepEqual(w.medianRival, { traffic: 5500, rivalsCounted: 2, yourShare: '91%' });
   assert.equal(w.exactPercentBeforeRounding, 50);
   const big = w.domains.find((d) => d.domain === 'big.com');
   assert.equal(big.trafficGapVsYou, 5000);
@@ -179,7 +183,7 @@ test('Competitor: ratio, cap and rank from the domains', () => {
 });
 
 test('Hub and Spoke: the health parts follow the v2 formula, with no size part', () => {
-  const w = buildWorking('hub', { clusters: [{ name: 'Whitening', health: 62, isGap: false, members: 8, meanDepth: 2 }] });
+  const w = buildWorking('hub', { methodVersion: 2, clusters: [{ name: 'Whitening', health: 62, isGap: false, members: 8, meanDepth: 2 }] });
   const parts = w.clusters[0].healthParts;
   assert.deepEqual(parts.hubPresent, { points: 30, max: 30 });
   assert.deepEqual(parts.clickDepth, { points: 15, max: 20 });
@@ -191,7 +195,7 @@ test('Hub and Spoke: the health parts follow the v2 formula, with no size part',
 });
 
 test('Hub and Spoke: a suggested hub earns half the hub points; a missing one none', () => {
-  const w = buildWorking('hub', { clusters: [
+  const w = buildWorking('hub', { methodVersion: 2, clusters: [
     { name: 'A', health: 40, hubConfidence: 'suggested', meanDepth: 4 },
     { name: 'B', health: 10, isGap: true, meanDepth: 4 },
   ] });
@@ -201,6 +205,17 @@ test('Hub and Spoke: a suggested hub earns half the hub points; a missing one no
   assert.equal(a.healthParts.vocabularyBreadthPlusHubSpokeLinking.points, 15);
   assert.equal(b.healthParts.hubPresent.points, 0);
   assert.equal(b.healthParts.vocabularyBreadthPlusHubSpokeLinking.points, 0);
+});
+
+// HS-04: v2 parts subtracted from a v1 health called 11–28 points "breadth +
+// linking" on hub-less clusters. No stamp = the earlier method: no breakdown.
+test('Hub and Spoke: an analysis without the method stamp gets no v2 breakdown', () => {
+  const w = buildWorking('hub', { clusters: [{ name: 'Gap', health: 24, isGap: true, meanDepth: 2 }] });
+  assert.equal(w.clusters[0].healthParts, undefined);
+  assert.equal(w.clusters[0].calculation, undefined);
+  assert.equal(w.clusters[0].health, 24);
+  assert.match(w.earlierMethod, /earlier method/);
+  assert.equal(buildWorking('hub', { methodVersion: 'v2', clusters: [] }).earlierMethod, undefined);
 });
 
 test('Hub and Spoke: clusters come weakest first', () => {
@@ -293,4 +308,29 @@ test('Tech Audit (3.6): on capped pages the what-if uses the exact gain, and sit
   assert.equal(w.rulesTotalBySeverity.site.points, 5);
   assert.equal(w.rulesTotalBySeverity.error.points, 99.99);
   assert.match(w.fewestFixesToReach[50], /a, b, c/, 'the report\'s exact plan is used as sent');
+});
+
+// AR-14: a check stored under an older rule is re-weighted, not re-checked, so
+// its fix is not priced ("AI bot rules +31").
+test('Agent Readiness: a check not re-checked has no price', () => {
+  const w = buildWorking('agent', {
+    site: { score: 40 },
+    httpChecks: [{ id: 'aibots', label: 'AI bot rules', status: 'info', olderRule: true }, { id: 'robots', status: 'pass' }, { id: 'markdown', status: 'fail' }],
+    onPageChecks: [],
+  });
+  const bots = w.checks.find((c) => c.id === 'aibots');
+  assert.equal(bots.totalScoreEffect, null);
+  assert.equal(bots.scoreIfOnlyThisWereFixed, undefined);
+  assert.match(bots.notRechecked, /not re-checked/);
+});
+
+// SG-9, AR-14, AV-15, D10a: the method text describes stored results honestly.
+test('method text: stored results keep their own rules; no blend, no "half of each"', () => {
+  const all = methodologyFor('overview');
+  assert.match(all, /keeps the outcomes of the rules in force when it ran/);
+  assert.match(all, /re-weighted to the 70\/20\/10 tiers[\s\S]*NOT re-checked/);
+  assert.doesNotMatch(all, /half of each/);
+  assert.doesNotMatch(all, /named 40, rank 25/);
+  assert.doesNotMatch(all, /Duplicate checks are counted once/);
+  assert.doesNotMatch(all, /pages that returned an error or a bot wall are left out/);
 });

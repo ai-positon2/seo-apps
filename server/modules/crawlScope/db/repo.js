@@ -17,6 +17,11 @@
 // supabase/migrations/0010_crawlscope.sql.
 
 const { regrade, currentSeverity } = require('../currentSeverity');
+// Findings about Cloudflare email-protection addresses (mailto: links in
+// disguise) are left out of every read, so crawls stored before the crawler
+// skipped them read as they would if re-run (cdnPaths.js, TA-1).
+const { CDN_MANAGED_FINDING_SQL } = require('../cdnPaths');
+const NOT_CDN = `not ${CDN_MANAGED_FINDING_SQL('data')}`;
 const { json } = require("../../../services/db");
 
 // jsonb columns per table. Needed because node-postgres encodes a JS array as a
@@ -1080,10 +1085,18 @@ async function replaceRuleFindings(client, runId, owner, ruleIds, findings, roll
 // it most.
 async function listRunFindingRollup(client, runId) {
   const rows = await client.rows(
-    `select rule_id, severity, category, count, detail
-       from crawl_run_findings
-      where run_id = $1
-      order by count desc
+    `select r.rule_id, r.severity, r.category,
+            greatest(0, r.count - coalesce(c.n, 0)) as count, r.detail
+       from crawl_run_findings r
+       -- The instances about Cloudflare email-protection addresses, taken out
+       -- of the stored count as they are out of every instance read.
+       left join (select rule_id, count(*)::int as n
+                    from crawl_run_finding_instances
+                   where run_id = $1 and not (${NOT_CDN})
+                   group by rule_id) c on c.rule_id = r.rule_id
+      where r.run_id = $1
+        and greatest(0, r.count - coalesce(c.n, 0)) > 0
+      order by 4 desc
       limit 200`,
     [runId],
   );
@@ -1110,7 +1123,7 @@ async function listRunFindingInstancesPage(client, runId, { offset = 0, limit = 
   const from = Math.max(0, Number(offset) || 0);
   const rows = await client.rows(
     `select data from crawl_run_finding_instances
-      where run_id = $1
+      where run_id = $1 and ${NOT_CDN}
       order by id asc
       limit $2 offset $3`,
     [runId, size, from],
@@ -1179,7 +1192,7 @@ async function listAllRunFindingInstances(client, runId, { cap = FINDINGS_READ_C
                 row_number() over (order by id) as n,
                 count(*) over ()                as total
            from crawl_run_finding_instances
-          where run_id = $1
+          where run_id = $1 and ${NOT_CDN}
        ) s
         where (n - 1) % $2 = 0 and n <= $3
         order by id asc`,
@@ -1246,7 +1259,7 @@ async function listAllRunFindingInstances(client, runId, { cap = FINDINGS_READ_C
           const page = await client.rows(
             `select id, ${PAGE_COLUMNS}
                from crawl_run_finding_instances
-              where run_id = $1 and rule_id = $2 and id > $3
+              where run_id = $1 and rule_id = $2 and id > $3 and ${NOT_CDN}
               order by id asc
               limit $4`,
             [runId, ruleId, after, Math.min(PAGE, limit - rows.length)],
@@ -1280,7 +1293,7 @@ async function listAllRunFindingInstances(client, runId, { cap = FINDINGS_READ_C
         ? await client.rows(
           `select ${PAGE_COLUMNS}
              from crawl_run_finding_instances
-            where run_id = $1 and id >= $2 and id < $3
+            where run_id = $1 and id >= $2 and id < $3 and ${NOT_CDN}
             order by id asc`,
           [runId, starts[i].id, following.id],
         )
@@ -1288,7 +1301,7 @@ async function listAllRunFindingInstances(client, runId, { cap = FINDINGS_READ_C
         : await client.rows(
           `select ${PAGE_COLUMNS}
              from crawl_run_finding_instances
-            where run_id = $1 and id >= $2
+            where run_id = $1 and id >= $2 and ${NOT_CDN}
             order by id asc
             limit $3`,
           [runId, starts[i].id, total - (Number(starts[i].n) - 1)],
@@ -1319,7 +1332,7 @@ async function listRunFindingInstanceRollup(client, runId) {
             count(*)                        as count,
             count(distinct data->>'url')    as pages
        from crawl_run_finding_instances
-      where run_id = $1
+      where run_id = $1 and ${NOT_CDN}
       group by rule_id`,
     [runId],
   );
@@ -1401,6 +1414,7 @@ async function listRunFindingUrlCounts(client, runId, { signal = null, ms = URL_
              on v.run_id = f.run_id and v.finding_id = f.finding_id
           where f.run_id = $1
             and coalesce(f.data->>'ruleId', f.rule_id, '') <> all($3::text[])
+            and not ${CDN_MANAGED_FINDING_SQL('f.data')}
        ),
        -- The table drops a rule on a page when ANY finding of it there was
        -- dismissed; the page's own list drops each dismissed finding alone.

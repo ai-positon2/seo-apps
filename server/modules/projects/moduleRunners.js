@@ -1342,6 +1342,11 @@ async function runHubSpoke({ project, domains }) {
       pagesWithNoInboundLink: pages.filter((p) => hasFlag(p, 'orphan') || p.inboundLinkCount === 0).length,
       unassignedCount: unassigned.length,
       meanHealth,
+      // The cluster health formula this run's score was made with (config.js
+      // CLUSTER_HEALTH_VERSION, also on the analysis). Two runs made with
+      // different formulas are not compared, and one made with an earlier
+      // formula is not explained with the current one (HS-02).
+      healthVersion: analysis.healthVersion ?? require('../contentArchitect/config').CLUSTER_HEALTH_VERSION,
       crawlCapped: input.meta.capped,
       incompleteReason: input.meta.incompleteReason ?? null,
       urlCap: input.meta.urlCap,

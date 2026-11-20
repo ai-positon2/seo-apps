@@ -1198,7 +1198,8 @@ async function hideCheck({ access, ruleId, reason = null }) {
     ruleId: id,
     hiddenBy: access.actorEmail || null,
     hiddenAt: new Date().toISOString(),
-    reason: reason && String(reason).trim() ? String(reason).trim().slice(0, hiddenChecksLib.MAX_REASON) : null,
+    // Why it was hidden, stored beside the id (TA-3). Optional; a string only.
+    reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, hiddenChecksLib.MAX_REASON) : null,
   };
   let row;
   try {
@@ -1298,7 +1299,8 @@ async function archiveCluster({ access, entry }) {
     throw invalid(`A client can archive at most ${MAX_ARCHIVED_CLUSTERS} topics.`);
   }
 
-  const reason = entry.reason && String(entry.reason).trim() ? String(entry.reason).trim().slice(0, 500) : null;
+  // Why it was archived, stored beside the anchor (HS-11). Optional; a string only.
+  const reason = typeof entry.reason === 'string' && entry.reason.trim() ? entry.reason.trim().slice(0, 500) : null;
   const stored = {
     key: String(entry.key),
     anchor: {

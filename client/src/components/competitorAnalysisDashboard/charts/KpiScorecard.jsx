@@ -2,7 +2,7 @@ import { fmtCompact } from '../utils';
 import { InfoDot } from '../../explain';
 
 // Client-centric KPI tile: the client's value, its rank in the set, a delta
-// vs. the leader (or vs. the median when the client IS the leader), and a
+// vs. the leader (or vs. the median rival when the client IS the leader), and a
 // thin inline bar for at-a-glance context. Answers "where do we stand" in
 // one glance, before any full comparison chart.
 // `info` is an explainer key (components/explain) for an "i" after the label.
@@ -19,7 +19,7 @@ export function KpiScorecard({ label, stat, formatValue = fmtCompact, info, info
   } else if (leaderValue > 0) {
     if (isLeader) {
       const ratio = medianValue > 0 ? clientValue / medianValue : 1;
-      deltaText = ratio >= 1.05 ? `${ratio.toFixed(1)}× vs. median` : 'Leading the set';
+      deltaText = ratio >= 1.05 ? `${ratio.toFixed(1)}× vs. median rival` : 'Leading the set';
       deltaVariant = 'success';
     } else {
       const ratio = clientValue > 0 ? leaderValue / clientValue : null;

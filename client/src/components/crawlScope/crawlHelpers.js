@@ -276,6 +276,22 @@ export function filterResults(results, { tab = 'all', issueFilter = '', filter =
 // detail. Kept in the weights (at 0) so every caller's shape is unchanged.
 export const HEALTH_WEIGHTS = { error: 40, warning: 10, notice: 0 };
 
+// Cloudflare's email-protection address (/cdn-cgi/l/email-protection#…) is a
+// mailto: link in disguise, never a page or a broken link. The crawler skips it
+// now (server crawlScope/cdnPaths.js), but crawls stored before that hold
+// findings about it, charged as broken internal links on every page with an
+// email link (Piece of Cake 37 instead of 76). The server leaves them out of
+// what it sends; these keep any that arrive another way (an old run's summary,
+// a cached list) out of the score and the lists too (TA-1).
+const CDN_EMAIL_PROTECTION = /\/cdn-cgi\/l\/email-protection/i;
+export const isCdnManagedUrl = (value) => CDN_EMAIL_PROTECTION.test(String(value || ''));
+export const isCdnManagedFinding = (finding) =>
+  isCdnManagedUrl(finding?.url) || isCdnManagedUrl(finding?.targetUrl);
+const withoutCdnManaged = (findings) => {
+  const list = findings || [];
+  return list.some(isCdnManagedFinding) ? list.filter((f) => !isCdnManagedFinding(f)) : list;
+};
+
 export const isScoredPage = (result) =>
   isHtmlPage(result) &&
   !result.crawlRefused &&
@@ -361,8 +377,9 @@ export function siteLevelRules(findings, scoredUrls) {
   return out;
 }
 
-export function healthMetrics(results, findings = []) {
-  const internalResults = results.filter((item) => item.scope !== 'External');
+export function healthMetrics(results, allFindings = []) {
+  const findings = withoutCdnManaged(allFindings);
+  const internalResults = results.filter((item) => item.scope !== 'External' && !isCdnManagedUrl(item.url));
   // A response that refused the crawler (bot protection, rate limiting — the
   // analyzer's crawl-blocked finding) is not one of the site's pages: nothing
   // was learned about it, so it is neither counted clean nor counted broken.
@@ -639,12 +656,14 @@ export function healthScoreExplanation(metrics) {
 // Groups the crawl's per-URL issues into one row per distinct issue, ordered by
 // severity then by how many URLs it touches. Findings marked resolved or false
 // positive are excluded so the overview tracks outstanding work.
-export function issueGroups(results, findings = []) {
+export function issueGroups(results, allFindings = []) {
+  const findings = withoutCdnManaged(allFindings);
   const dismissed = new Set(
     findings.filter((f) => DISMISSED.includes(f.reviewStatus)).map((f) => `${f.ruleId}|${f.url}`),
   );
   const map = new Map();
   for (const result of results) {
+    if (isCdnManagedUrl(result.url)) continue;
     for (const issue of result.issues || []) {
       if (dismissed.has(`${issue.id}|${result.url}`)) continue;
       const existing = map.get(issue.id) || {
@@ -672,7 +691,7 @@ export function issueGroups(results, findings = []) {
 // is a direct field check rather than issueGroups()'s composite-key lookup.
 export function siteScopedGroups(findings = []) {
   const map = new Map();
-  for (const f of findings) {
+  for (const f of withoutCdnManaged(findings)) {
     if (DISMISSED.includes(f.reviewStatus)) continue;
     const scope = f.scope || 'page';
     if (scope === 'page') continue;
@@ -1085,8 +1104,9 @@ export function pageIssueCards(findings, pageUrl, catalogById, pagesByRule = new
 // findings (False positive / Resolved) are excluded here too, matching
 // `issueGroups`'s existing dismissal semantics — a page you've already
 // resolved shouldn't still show a live issue badge for it.
-export function withEffectiveIssues(results, findings = []) {
-  if (!findings.length) return results;
+export function withEffectiveIssues(results, allFindings = []) {
+  if (!allFindings.length) return results;
+  const findings = withoutCdnManaged(allFindings);
   const dismissed = new Set(
     findings.filter((f) => DISMISSED.includes(f.reviewStatus)).map((f) => `${f.ruleId}|${f.url}`),
   );

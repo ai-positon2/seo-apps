@@ -530,7 +530,7 @@ function ClusterRow({ cluster, pageById, navigate, projectId, kbClient, suggesti
           )}
           {/* Only for a client's analysis: archives belong to the client. */}
           {archive?.supported && onArchive && (
-            <ArchiveTopicButton name={cluster.name} canArchive={Boolean(archive.canArchive)} onArchive={() => onArchive(cluster)} />
+            <ArchiveTopicButton name={cluster.name} canArchive={Boolean(archive.canArchive)} onArchive={(reason) => onArchive(cluster, reason)} />
           )}
         </span>
       </div>
@@ -935,7 +935,7 @@ export default function HubSpokeReport({ analysis, pageById, navigate, projectId
       </div>
 
       <div {...HIDE} style={{ display: 'contents' }}>
-        <Legend screen="hub" ctx={explainCtx} working={() => hubWorking({ clusters, pageById, archivedClusters: archivedTopics })} />
+        <Legend screen="hub" ctx={explainCtx} working={() => hubWorking({ clusters, pageById, archivedClusters: archivedTopics, analysis })} />
       </div>
     </div>
   );

@@ -2141,6 +2141,30 @@ function withAxisScores(report) {
   };
 }
 
+/**
+ * A stored page's findings ({ checks, scores, meta }) scored with today's
+ * calculateScores, on read (the SEO & GEO side of moduleEvidence's re-score).
+ *
+ * Only the scoring is today's: duplicate checks counted once, the current
+ * points, caps and bands. The checks themselves keep the statuses they were
+ * stored with — a page audited before v2 keeps its v1 length limits and
+ * canonical test, and says so (`v1Checks`, from the D8/D9 checks v2
+ * removed). Null when the report has no checks or no score to replace.
+ *
+ * The checks need only id, status, severity and category (T3's value or
+ * detail for answerability), so a projection of them is enough.
+ */
+function rescoreStoredReport(findings) {
+  const checks = Array.isArray(findings?.checks) ? findings.checks.filter(Boolean) : [];
+  if (!checks.length) return null;
+  const stored = findings?.scores?.overall;
+  if (stored === null || stored === undefined || !Number.isFinite(Number(stored))) return null;
+  const intent = findings?.meta?.page_intent === 'commercial' ? 'commercial' : 'informational';
+  const scores = calculateScores(checks, intent);
+  if (scores.overall === null) return null;
+  return { scores, v1Checks: checks.some((c) => c.id === 'D8' || c.id === 'D9') };
+}
+
 // ── §2: Page type detection (rule-based) ─────────────────────────────────────
 
 // Found by running the audit against real, randomly-selected pages: a page titled "Family Dentist in
@@ -2879,7 +2903,7 @@ async function runAllChecks(rawHtml, pageUrl, httpHeaders, keywords = [], option
 module.exports = {
   runAllChecks, batchHttpChecks, headRequest,
   // exported for the zero-dependency test runner
-  calculateScores, withAxisScores, resolvePageIntent, computeAnswerability, summarizeLocalBusiness,
+  calculateScores, withAxisScores, rescoreStoredReport, resolvePageIntent, computeAnswerability, summarizeLocalBusiness,
   toSameAsArray, validateOpeningHours, extractSchemaBlocks, SCORE_BUCKETS,
   countStatistics, contentOnlyText, detectPageType,
   // The report assistant (modules/reportChat/working.js) attributes a page's

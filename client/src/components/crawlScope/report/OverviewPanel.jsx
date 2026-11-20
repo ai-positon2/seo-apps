@@ -43,6 +43,8 @@ import { hiddenChecksNote } from '../hiddenChecks';
  *   page budget and why it stopped short, if it did
  * @param {Array?}  props.hiddenChecks  the checks hidden for this client
  *   (hiddenCheckRows), already out of `metrics` and `groups`; the card says so
+ * @param {number?} props.scoreWithHidden  the score with those checks counted,
+ *   stated beside the note so hiding never lifts the score silently (TA-3)
  */
 // The points chip on a loss bar. Never "−0 pts": a band that costs nothing by
 // design says so, and one whose share rounds below a point says "<1".
@@ -55,7 +57,7 @@ export function lossChip(band) {
 export default function OverviewPanel({
   metrics, counts, groups, catalogById, provisional = false, crawled = null,
   diagnostics = null, capped = null, coverage = null, comparison = null, onOpenIssue = null,
-  issueHref = null, hiddenChecks = [],
+  issueHref = null, hiddenChecks = [], scoreWithHidden = null,
 }) {
   // Minimal (CMO) view: the HTML-pages tile is hidden, so the tile row closes up to two.
   const { minimal } = useMinimalView();
@@ -155,6 +157,12 @@ export default function OverviewPanel({
                   <path d="M1 1l22 22" />
                 </svg>
                 {hiddenChecksNote(hiddenChecks.length)}
+                {Number.isFinite(scoreWithHidden) && health !== null && (() => {
+                  const lift = health - Math.round(scoreWithHidden);
+                  return lift
+                    ? ` (${lift > 0 ? '+' : '−'}${Math.abs(lift)} point${Math.abs(lift) === 1 ? '' : 's'}; ${Math.round(scoreWithHidden)} with them)`
+                    : ' (no change to the score)';
+                })()}
               </span>
             )}
           </div>
@@ -425,14 +433,14 @@ export default function OverviewPanel({
             <InfoDot explainKey="t_first" ctx={explainCtx} />
           </span>
           {/* Nothing while the crawl runs. This is the first three rows of the
-              issue list, ranked by severity then reach — and until the full
+              issue list, ranked by the points fixing each wins back — and until the full
               audit has run, the only candidates are the crawler's live status
               checks. "Fix these three redirects first" is bad advice offered
               with confidence, which is worse than no advice. */}
           {provisional && <AnalyzingNotice crawled={crawled} />}
 
-          {/* The top three problems in the order the report already ranks them
-              — severity, then how many pages they touch — with the catalog's own
+          {/* The top three problems by the points fixing each would win back
+              (metrics.ruleLoss; on a capped run, the run's own order), with the catalog's own
               remediation under each. Nothing is composed here: this is the first
               three rows of the list on the next tab, so the two cannot disagree
               about what matters most. */}
@@ -579,11 +587,14 @@ function HealthExplainer({ health, breakdown, htmlCount }) {
   return (
     <>
       <strong style={{ color: 'var(--text)', fontSize: 13.5 }}>How site health is scored</strong>
-      <span>A measure of how many technical problems the crawl found, across every page it audited.</span>
+      <span>A measure of how many technical problems the crawl found, across every HTML page it audited (internal pages that answered 2xx; redirects, error pages, files and pages that refused the crawler are not scored).</span>
       {step(1, 'Every audited page starts at 100.')}
       {step(2, `It loses ${HEALTH_WEIGHTS.error} points for each kind of error it has and ${HEALTH_WEIGHTS.warning} for each kind of warning — never below 0. Notices are listed but cost nothing.`)}
       {step(3, `The site score is the average across the ${htmlCount.toLocaleString()} HTML pages audited.`)}
-      {step(4, `Problems no audited page carries are charged once for the site: site-wide ones such as a blocked crawler or robots.txt (${SITE_LEVEL_WEIGHTS.site.error} per error, ${SITE_LEVEL_WEIGHTS.site.warning} per warning), and ones only on redirects or files (${SITE_LEVEL_WEIGHTS.offPage.error} and ${SITE_LEVEL_WEIGHTS.offPage.warning}). At most ${SITE_LEVEL_CAP} points in all.`)}
+      {/* What the code charges (TA-10): resource-file checks (unminified or
+          uncached CSS and JavaScript) are site-scoped, so they cost the site
+          rate, not the off-page one. */}
+      {step(4, `Problems no audited page carries are charged once for the site: site-wide ones and problems with resource files, such as a blocked crawler, robots.txt or unminified CSS and JavaScript (${SITE_LEVEL_WEIGHTS.site.error} per error, ${SITE_LEVEL_WEIGHTS.site.warning} per warning), and page problems found only on redirects, error pages or other unscored URLs (${SITE_LEVEL_WEIGHTS.offPage.error} and ${SITE_LEVEL_WEIGHTS.offPage.warning}). At most ${SITE_LEVEL_CAP} points in all.`)}
       <span
         className="num"
         style={{

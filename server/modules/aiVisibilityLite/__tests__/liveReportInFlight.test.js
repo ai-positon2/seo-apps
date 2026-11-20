@@ -70,6 +70,18 @@ const cap = (runId, i, over = {}) => ({
       const live = await routes.buildLiveReport({ id: 'proj-x' }, { budget: false });
       assert.strictEqual(live.built, null);
     });
+
+    // AV-8: opening the report started paid tone/brand readings. Read from the
+    // source, so the check itself can never make a model call.
+    await test('the report GET starts no backfill; the run does', async () => {
+      const src = require('fs').readFileSync(require('path').join(__dirname, '../routes.js'), 'utf8');
+      const get = src.slice(src.indexOf("router.get('/:projectId/report'"), src.indexOf('// ── Backfill'));
+      assert.ok(get.length > 0, 'found the report route');
+      assert.ok(!/startBackfill\(/.test(get), 'the GET does not start a backfill');
+      assert.ok(/backfillState\(projectId\)/.test(get), 'it only reports one in progress');
+      const run = src.slice(src.indexOf("router.post('/:projectId/run'"), src.indexOf("router.get('/:projectId/runs'"));
+      assert.ok(/backfillAfterRun\(/.test(run), 'the run starts it');
+    });
   } finally {
     Object.assign(store, {
       capturesForProject: saved.capturesForProject, listPrompts: saved.listPrompts, getProfile: saved.getProfile,

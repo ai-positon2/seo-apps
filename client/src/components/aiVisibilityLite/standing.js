@@ -11,10 +11,18 @@
 // The fallback sentence names the real reason there is nothing to compare:
 // no competitors tracked (the only case that should ask for one), no answers
 // in the period, or tracked competitors never named.
+//
+// A verdict also needs a real race (AV-1): at least one tracked rival named
+// in MIN_RIVAL_NAMED answers, and MIN_ANSWERS measured answers in all. 9 of
+// 16 measured projects read 'LEADING' — 6 of them against rivals no answer
+// ever named, FishAudio at 5% named, Gentle Dental on one named answer.
+
+export const MIN_RIVAL_NAMED = 3;
+export const MIN_ANSWERS = 10;
 
 /**
  * @param {object} report  the lite report
- * @returns {{ranked, rank, tied, tiedWith, allZero, verdict, sentence}}
+ * @returns {{ranked, rank, tied, tiedWith, allZero, verdict, sentence, comparable}}
  */
 export function standingOf(report) {
   const all = report?.brands || [];
@@ -26,7 +34,10 @@ export function standingOf(report) {
   const headline = report?.headline?.namedRate?.value;
   const brandName = client?.name || 'You';
 
-  const comparable = Boolean(client) && ranked.length >= 2 && headline !== null && headline !== undefined;
+  const others = ranked.filter((b) => !b.isClient);
+  const rivalPresent = others.some((b) => (Number(b.named) || 0) >= MIN_RIVAL_NAMED);
+  const comparable = Boolean(client) && ranked.length >= 2 && headline !== null && headline !== undefined
+    && rivalPresent && answers >= MIN_ANSWERS;
   const ahead = client ? ranked.filter((b) => b.namedRate.value > client.namedRate.value).length : 0;
   const rank = client ? ahead + 1 : 0;
   const tiedWith = client
@@ -41,7 +52,6 @@ export function standingOf(report) {
     else verdict = rank <= Math.ceil(ranked.length / 2) ? 'HOLDING' : 'BEHIND';
   }
 
-  const others = ranked.filter((b) => !b.isClient);
   const runnerUp = others.find((b) => b.namedRate.value <= (client?.namedRate.value ?? Infinity) && !tiedWith.includes(b))
     || others[0] || null;
   const names = (list) => (list.length <= 2
@@ -49,8 +59,15 @@ export function standingOf(report) {
     : `${list.slice(0, -1).map((b) => b.name).join(', ')} and ${list[list.length - 1].name}`);
 
   let sentence;
-  if (comparable && allZero) {
+  const noRace = Boolean(client) && others.length > 0 && answers > 0 && !comparable;
+  if (noRace && allZero) {
     sentence = `Neither ${brandName} nor ${names(others)} was named in any of the ${answers} answers.`;
+  } else if (noRace && answers < MIN_ANSWERS) {
+    sentence = `Only ${answers} answer${answers === 1 ? ' was' : 's were'} measured — too few to rank `
+      + `${brandName} against the brands this project tracks.`;
+  } else if (noRace) {
+    sentence = 'No tracked competitor appears in these answers'
+      + (others.some((b) => b.named > 0) ? ' often enough to compare against.' : '.');
   } else if (comparable && tied && rank === 1) {
     sentence = `${brandName} is level with ${names(tiedWith)} at ${client.namedRate.display} of answers, `
       + `the most of the ${ranked.length} brands this project tracks.`;
@@ -73,8 +90,22 @@ export function standingOf(report) {
   }
 
   return {
-    ranked, rank, tied, tiedWith, allZero, verdict, sentence, competitorCount,
+    ranked, rank, tied, tiedWith, allZero, verdict, sentence, competitorCount, comparable,
   };
+}
+
+/**
+ * "1 in 10 AI answers mention you" — the named rate as a reader says it.
+ * Below 10% "N in 10" rounded 5% up to "1 in 10" (AV-9), doubling it; there
+ * the phrase is "about 1 in N" with N from the rate itself, so 5% reads
+ * "about 1 in 20" and 8% "about 1 in 13".
+ */
+export function mentionPhrase(rate) {
+  if (rate === 0) return 'no AI answer mentions you yet.';
+  if (rate >= 0.95) return 'almost every AI answer mentions you.';
+  if (rate < 0.01) return 'fewer than 1 in 100 AI answers mention you.';
+  if (rate < 0.1) return `about 1 in ${Math.round(1 / rate)} AI answers mention you.`;
+  return `${Math.round(rate * 10)} in 10 AI answers mention you.`;
 }
 
 /**

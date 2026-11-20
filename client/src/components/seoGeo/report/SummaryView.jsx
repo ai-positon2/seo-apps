@@ -45,6 +45,17 @@ const PLATFORMS = [
 // server-side, and not counted as passes or failures here either.
 const UNSCORED = new Set(['skipped', 'na', 'informational']);
 
+/** True for the site's root page ("https://x.com/", "https://x.com"). */
+function isRootUrl(url) {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return (u.pathname === '/' || u.pathname === '') && !u.search;
+  } catch {
+    return false;
+  }
+}
+
 export default function SummaryView({ findings, ai, onOpenDetails, scope = null }) {
   const scores = findings?.scores || {};
   const summary = ai?.summary || null;
@@ -142,6 +153,20 @@ export default function SummaryView({ findings, ai, onOpenDetails, scope = null 
   // the site view the headline is the site average, not this page's score, so
   // the page-score example (and its cap) is left out rather than quoting a
   // number the screen does not show. The check counts stay this page's.
+  // What the headline covers, said in the default view (SG-7): a single-page
+  // report on the site's root is the homepage alone, and the project's setup
+  // audit — the dashboard card's score — is exactly that.
+  const homepageOnly = !siteView && (scope?.homepageOnly === true || isRootUrl(findings?.meta?.url));
+  // The GEO hold, said beside the headline rather than only inside the GEO
+  // side (SG-3): on one page its cap, on the site view how many pages it held.
+  const geoHeld = siteView
+    ? (siteGeo?.cap?.siteCount > 0
+      ? `GEO held on ${siteGeo.cap.siteCount} of ${scoredCount} page${scoredCount === 1 ? '' : 's'} by a rule-based check; the overall score is not held.`
+      : null)
+    : (scores.geoHold
+      ? `GEO held at ${scores.geoHold.value} by a rule-based check; the overall score is not held.`
+      : scores.geo?.cap?.applied ? `GEO held at ${scores.geo.cap.value} by a rule-based check until it is fixed.` : null);
+
   const explainCtx = {
     overall: siteView ? null : overall,
     cap: siteView ? null : cap,
@@ -189,15 +214,23 @@ export default function SummaryView({ findings, ai, onOpenDetails, scope = null 
                   + (unscoredCount ? ` ${unscoredCount} page${unscoredCount === 1 ? '' : 's'} returned an error and ${unscoredCount === 1 ? 'is' : 'are'} not scored.` : '')
                 : capNote}
             </span>
-            {/* Fix 4.1: answerability as its own figure, and the GEO hold said
-                beside the headline rather than only inside the GEO side. */}
+            {/* Visible in the default view: what the score covers, and whether
+                a rule holds the GEO side (SG-3, SG-7). */}
+            {homepageOnly && (
+              <span style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.5, maxWidth: 460 }}>
+                This score covers the homepage only, not the whole site.
+              </span>
+            )}
+            {geoHeld && (
+              <span style={{ fontSize: 12.5, color: 'var(--viz-warn)', lineHeight: 1.5, maxWidth: 460 }}>
+                {geoHeld}
+              </span>
+            )}
+            {/* Fix 4.1: answerability as its own figure. */}
             {!siteView && scores.answerability && (
               <span {...HIDE} style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.5, maxWidth: 460 }}>
                 <strong style={{ color: 'var(--text)' }}>Answerability {scores.answerability.score}/10</strong>
-                {' · '}{scores.answerability.label}
-                {scores.geoHold
-                  ? `. It holds the GEO score at ${scores.geoHold.value}; the overall score is not held.`
-                  : '.'}
+                {' · '}{scores.answerability.label}.
               </span>
             )}
           </div>
@@ -393,7 +426,7 @@ export default function SummaryView({ findings, ai, onOpenDetails, scope = null 
               </span>
               <span style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.5, flex: '1 1 280px' }}>
                 {scores.geo.cap?.applied
-                  ? `${scores.geo.cap.reasons.join(' ')} That is the gap these engines report, so the GEO score is held at ${scores.geo.cap.value} until it is fixed.`
+                  ? `${scores.geo.cap.reasons.join(' ')} A rule-based check on this page found that gap, so the GEO score is held at ${scores.geo.cap.value} until it is fixed.`
                   : 'Measured from the page’s GEO checks; the engine reads below are the AI analysis of the same page.'}
               </span>
             </div>

@@ -186,6 +186,36 @@ export function readinessScore({ httpChecks = [], onPageChecks = [] } = {}) {
   return { score: Math.round(exact), exact, ...out };
 }
 
+/** The server's levelFromScore: the readiness level a score sits at. */
+export function levelFromScore(score) {
+  if (score >= 90) return 'Level 4 — Agent native';
+  if (score >= 80) return 'Level 3 — Future-ready';
+  if (score >= 60) return 'Level 2 — Getting ready';
+  if (score >= 40) return 'Level 1 — Early steps';
+  return 'Level 0 — Not started';
+}
+
+/**
+ * The server's quickWinProjection: the score with every failing quick check
+ * fixed. A check not re-checked (olderRule) is never a win.
+ */
+export function quickWinProjection({ httpChecks = [], onPageChecks = [] } = {}) {
+  let count = 0;
+  const win = (c) => c?.status === 'fail' && c.effort === 'quick' && !c.olderRule;
+  const http = (Array.isArray(httpChecks) ? httpChecks : []).map((c) => {
+    if (!win(c)) return c;
+    count += 1;
+    return { ...c, status: 'pass' };
+  });
+  const onPage = (Array.isArray(onPageChecks) ? onPageChecks : []).map((c) => {
+    if (!win(c)) return c;
+    count += 1;
+    return { ...c, score: c.maxScore || 0 };
+  });
+  const { score } = readinessScore({ httpChecks: http, onPageChecks: onPage });
+  return { quickWinScore: score === null ? null : Math.min(100, score), quickWinCount: count };
+}
+
 /** True when a check records a real refusal of AI crawlers. */
 export function isBlockingCheck(check) {
   return Boolean(check) && check.status !== 'pass'
@@ -198,6 +228,12 @@ export function isBlockingCheck(check) {
  * Returns the report unchanged (same object) when nothing needed it, so a fresh
  * audit is never touched. Otherwise a copy, with `olderRules` listing what was
  * not re-checked and `olderRulesPoints` how many points those could be worth.
+ *
+ * The same rules as the server's re-score on read (markOlderRules and
+ * rescoreStoredReport in server/checks/agentReadinessScore.js): a check not
+ * re-checked is left out of the score and the quick wins. A report from a
+ * project reaches the page already reconciled there, so this changes nothing
+ * on it; a report the server did not reconcile is scored here the same way.
  */
 export function reconcileStoredReport(result) {
   if (!result || !Array.isArray(result.checks) || !result.checks.length) return result;
@@ -206,6 +242,7 @@ export function reconcileStoredReport(result) {
   let changed = false;
 
   const checks = result.checks.map((c) => {
+    if (!c || c.olderRule) return c;
     const tech = String(c.tech || '');
     if (c.id === 'aibots' && c.status === 'fail' && INTERIM_AIBOTS_FAIL.test(tech)) {
       // The interim rule failed only when robots.txt was readable and
@@ -240,19 +277,30 @@ export function reconcileStoredReport(result) {
   });
 
   if (!changed) return result;
-  // What the score would be if every check not re-checked passed, by the
-  // current formula, over the report's own checks as scored.
-  const scored = readinessScore({ httpChecks: result.checks, onPageChecks: result.onPageChecks });
+  // The score over the checks that were re-checked, and what it would be if
+  // every check not re-checked passed.
+  const scored = readinessScore({ httpChecks: checks, onPageChecks: result.onPageChecks });
   const best = readinessScore({
-    httpChecks: result.checks.map((c) => (olderRules.includes(c.id) ? { ...c, status: 'pass' } : c)),
+    httpChecks: checks.map((c) => (c?.olderRule ? { ...c, olderRule: false, status: 'pass' } : c)),
     onPageChecks: result.onPageChecks,
   });
-  const points = olderRules.length && scored.exact !== null ? Math.round(best.exact - scored.exact) : 0;
+  const points = olderRules.length && scored.exact !== null && best.exact !== null
+    ? Math.round(best.exact - scored.exact) : 0;
+  const site = result.site || {};
+  const rescore = !result.blocked && !site.blocked && Number.isFinite(site.score) && scored.score !== null;
   return {
     ...result,
     checks,
     olderRules,
     olderRulesPoints: Math.max(0, points),
+    ...(rescore ? {
+      site: {
+        ...site,
+        score: scored.score,
+        level: levelFromScore(scored.score),
+        ...quickWinProjection({ httpChecks: checks, onPageChecks: result.onPageChecks }),
+      },
+    } : {}),
   };
 }
 

@@ -1616,6 +1616,35 @@ function build({
     headline.namedRate.deltaDisplay = inNoise ? null : fmt.formatDelta('percent', currentForDelta.score / 100, previous.score / 100).deltaDisplay;
     if (inNoise) headline.namedRate.withinNoise = true;
   }
+  // Score, share of voice and position compared this period's FULL set with
+  // the previous period's shared one (AV-16) — the effect of editing the
+  // question set read as a move. Each is re-taken over the questions both
+  // periods asked; with no such pair there is no delta.
+  const nowMeasured = scoring.measuredRows(deltaNow);
+  const nowClientRow = nowMeasured.length
+    ? (brandTable(nowMeasured, brand, competitors).find((b) => b.isClient) || null) : null;
+  const nowCitable = nowMeasured.filter((r) => r.cited !== null);
+  const nowComposite = comparable && currentForDelta && nowMeasured.length >= minMeasured
+    ? compositeScore({
+      named: currentForDelta.score,
+      rank: rankToScore(nowClientRow ? nowClientRow.mentionRank.value : null, trackedBrandCount),
+      perception: latestPerception ? latestPerception.score : null,
+      cited: shareScore(nowCitable.filter((r) => r.cited).length, nowCitable.length),
+    })
+    : null;
+  const sameSetDelta = (m, kind, now, prev) => {
+    if (!m) return;
+    const d = comparable ? fmt.formatDelta(kind, now, prev) : { delta: null, deltaDisplay: null };
+    m.delta = d.delta;
+    m.deltaDisplay = d.deltaDisplay;
+  };
+  sameSetDelta(headline.score, 'score', nowComposite, previousComposite);
+  sameSetDelta(headline.shareOfMentions, 'percent',
+    nowClientRow ? nowClientRow.shareOfMentions.value : null,
+    prevClientRow ? prevClientRow.shareOfMentions.value : null);
+  sameSetDelta(headline.mentionRank, 'position',
+    nowClientRow ? nowClientRow.mentionRank.value : null,
+    prevClientRow ? prevClientRow.mentionRank.value : null);
   if (headline.score?.delta !== null && headline.score?.delta !== undefined && interval
       && Math.abs(headline.score.delta) < interval.margin) {
     headline.score.delta = null;

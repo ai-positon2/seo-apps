@@ -126,8 +126,6 @@ export const PAGE_TYPE_LABELS = {
 // NOT the same text as a metric's `note` — that's a data-specific caveat
 // ("Averaged across 3 runs"), this is the constant definition.
 export const METRIC_INFO = {
-  score: 'Named, ranked, how warmly you’re described, and cited as a source — blended into one 0–100 number.',
-  avgScore: 'The same 0–100 score, averaged across every measurement run this project has completed, not just this one.',
   namedRate: 'How often AI mentions you at all, out of every answer we could actually check.',
   shareOfMentions: 'Of every brand AI names in these answers — yours and your tracked competitors’ — how much of that is you.',
   citationRate: 'How often AI links to your site as a source, rather than just saying your name.',

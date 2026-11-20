@@ -1120,5 +1120,232 @@ test('hub and spoke runs from before and after the scope change are not diffed',
   assert.strictEqual(changes.hubSpokeComparability(again, after), null);
 });
 
-console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed ? 1 : 0);
+// ── The fix list, from stored evidence (scoring plan 1.2, 1.3, 1.4, 4.1) ────
+//
+// Offline: every database read below is stubbed, and nothing connects.
+
+section('backlog — our own limits and off-page items (OV-4)');
+
+const tech = (over) => item({ moduleKey: 'technical', costsPoints: true, reach: 'scored', ...over });
+
+test('a blocked crawler, refused URLs and a crawl budget are never fixes', () => {
+  const built = backlog.buildBacklog({
+    crawl: { internalPages: 100 },
+    items: [
+      tech({ ruleId: 'crawl-blocked', title: 'Crawler blocked or rate-limited', severity: 'error', reach: 'site', ourLimit: true, scope: null }),
+      tech({ ruleId: 'page-4xx', title: 'Pages returning 4XX', severity: 'error', reach: 'unscored', urlCount: 7853, ourLimit: true, scope: null }),
+      tech({ ruleId: 'dup', title: 'Duplicate pages', severity: 'error', pages: ['https://x.test/a'], pageCount: 8, urlCount: 8 }),
+    ],
+  });
+  assert.deepStrictEqual(built.actions.map((i) => i.ruleId), ['dup']);
+  assert.deepStrictEqual(built.notFixes.map((i) => i.ruleId).sort(), ['crawl-blocked', 'page-4xx']);
+  assert.strictEqual(built.totals.criticalCosting, 1);
+  assert.strictEqual(built.totals.notFixes, 2);
+});
+
+test('an off-page item ranks after page errors, and never counts as critical', () => {
+  // thoughtworks' P1 was "Pages returning 4XX — One template change covers
+  // 7853 pages": 2 points once, above page errors costing 40 a page.
+  const built = backlog.buildBacklog({
+    crawl: { internalPages: 100 },
+    items: [
+      tech({ ruleId: 'off', title: 'Broken URLs', severity: 'error', reach: 'unscored', urlCount: 291, pages: [], pageCount: 0, scope: null }),
+      tech({ ruleId: 'site', title: 'Robots.txt issue', severity: 'error', reach: 'site', pages: [], pageCount: 0, scope: null }),
+      tech({ ruleId: 'warn', title: 'Thin pages', severity: 'warning', pages: ['https://x.test/b'], pageCount: 4, urlCount: 4 }),
+    ],
+  });
+  assert.strictEqual(built.actions[0].ruleId, 'warn', 'a page warning that costs points comes first');
+  const off = built.actions.find((i) => i.ruleId === 'off');
+  // Reach is "URLs we could not score", never a template of all URLs.
+  assert.strictEqual(off.effortHint, 'On 291 URLs we could not score');
+  assert.match(off.basisLine, /Only on URLs we could not score \(291\)/);
+  assert.strictEqual(built.totals.criticalCosting, 0);
+  assert.strictEqual(built.totals.siteWide, 2);
+});
+
+test('a sampled crawl rule keeps its true page count through exclusions', () => {
+  const pages = ['https://x.test/a', 'https://x.test/b'];
+  const built = backlog.buildBacklog(
+    { crawl: { internalPages: 10000 }, items: [tech({ ruleId: 'big', severity: 'error', pages, pageCount: 3658, urlCount: 3700, costingPages: null })] },
+    { excludedKeys: new Set([require('../crawledPages').canonicalKey('https://x.test/a')]) },
+  );
+  assert.strictEqual(built.actions[0].pageCount, 3657);
+  assert.strictEqual(built.totals.pagesWithCostingErrors, 3657, 'not the 1 page left in the sample');
+  assert.match(built.actions[0].basisLine, /3657 pages, 1 named/);
+});
+
+const asyncTests = [];
+const atest = (name, fn) => asyncTests.push([name, fn]);
+
+section('findingIndex — the crawl rules, totalled in SQL (OV-3, OV-2)');
+
+const db = require('../../../services/db');
+const moduleEvidence = require('../moduleEvidence');
+
+// 60,000 instances across six rules, as the per-rule aggregate returns them.
+// broken-internal-links is the rule the 50,000-row cap dropped on Eventgroove.
+const RULE_ROWS = [
+  { rule: 'permanent-redirect', severity: 'error', instances: 2999, urls: 218, scored_pages: 218, refused_urls: 0, site_scoped: false, scored_sample: ['https://x.test/r1'], other_sample: [], title: 'Permanent redirects' },
+  { rule: 'redirect-loop', severity: 'warning', instances: 5000, urls: 20, scored_pages: 20, refused_urls: 0, site_scoped: false, scored_sample: ['https://x.test/l1'], other_sample: [], title: 'Redirect loop' },
+  { rule: 'crawl-blocked', severity: 'error', instances: 1, urls: 1, scored_pages: 0, refused_urls: 0, site_scoped: true, scored_sample: null, other_sample: ['https://x.test/'], title: 'Crawler blocked or rate-limited' },
+  { rule: 'page-4xx', severity: 'error', instances: 500, urls: 500, scored_pages: 0, refused_urls: 500, site_scoped: false, scored_sample: null, other_sample: ['https://x.test/403'], title: 'Pages returning 4XX' },
+  { rule: 'robots-issue', severity: 'error', instances: 1, urls: 1, scored_pages: 0, refused_urls: 0, site_scoped: true, scored_sample: null, other_sample: ['https://x.test/robots.txt'], title: 'Robots.txt issue' },
+  { rule: 'broken-internal-links', severity: 'error', instances: 51499, urls: 3700, scored_pages: 3658, refused_urls: 0, site_scoped: false, scored_sample: ['https://x.test/b1', 'https://x.test/b2'], other_sample: ['https://x.test/x'], title: 'Broken internal links' },
+];
+
+function stubTotals() {
+  const seen = [];
+  const saved = { boundedRead: db.boundedRead, maybeOne: db.maybeOne };
+  db.boundedRead = async (ms, fn) => fn({
+    rows: async (sql, params) => { seen.push({ sql, params }); return RULE_ROWS.map((r) => ({ ...r })); },
+  });
+  db.maybeOne = async (sql) => {
+    if (/as hidden/.test(sql)) return { hidden: [] };
+    throw new Error(`unexpected maybeOne: ${sql}`);
+  };
+  return { seen, restore: () => Object.assign(db, saved) };
+}
+
+atest('a crawl of more than 50,000 findings keeps every rule, at its true page count', async () => {
+  const stub = stubTotals();
+  const saved = { costingRules: overviewModule.costingRules, crawlHealthWithin: overviewModule.crawlHealthWithin };
+  overviewModule.costingRules = async () => ({
+    byRule: new Map([
+      ['broken-internal-links', { severity: 'error', pageCount: 3658, pages: new Set(), urlsListed: false }],
+      ['redirect-loop', { severity: 'error', pageCount: 20, pages: new Set(['https://x.test/l1']), urlsListed: true }],
+      ['permanent-redirect', { severity: 'notice', pageCount: 218, pages: new Set(), urlsListed: false }],
+      ['robots-issue', { severity: 'error', pageCount: 0, pages: new Set(), urlsListed: true, siteLevel: 'site' }],
+      ['crawl-blocked', { severity: 'error', pageCount: 0, pages: new Set(), urlsListed: true, siteLevel: 'site' }],
+      ['page-4xx', { severity: 'error', pageCount: 0, pages: new Set(), urlsListed: true, siteLevel: 'offPage' }],
+    ]),
+    pending: false,
+    urlsPending: false,
+  });
+  overviewModule.crawlHealthWithin = async () => ({ htmlPages: 5000, loss: { error_loss: 60000, error_pages: 3700 } });
+  try {
+    const meta = {};
+    const items = await findingIndex.crawlAdapter({ id: 'big-run', finished_at: '2026-10-16T00:00:00Z' }, 5000, meta);
+    // Aggregated where the data lives, with no row cap in front of it.
+    assert.match(stub.seen[0].sql, /group by i\.rule/);
+    assert.ok(!stub.seen[0].params.includes(50000), 'no 50,000-row cap');
+    assert.strictEqual(RULE_ROWS.reduce((n, r) => n + r.instances, 0), 60000);
+    assert.deepStrictEqual(items.map((i) => i.ruleId).sort(), RULE_ROWS.map((r) => r.rule).sort());
+    const links = items.find((i) => i.ruleId === 'broken-internal-links');
+    assert.strictEqual(links.pageCount, 3658, 'scored pages, not the sample');
+    assert.strictEqual(links.instanceCount, 51499);
+    assert.strictEqual(links.reach, 'scored');
+    assert.strictEqual(meta.impact.errorPoints, 12, '60,000 points of error loss over 5,000 scored pages');
+
+    // Graded by today's catalog (OV-2): stored error / today notice costs nothing...
+    const notice = items.find((i) => i.ruleId === 'permanent-redirect');
+    assert.strictEqual(notice.severity, 'notice');
+    assert.strictEqual(notice.costsPoints, false);
+    // ...and stored warning / today error is an error that costs points.
+    const loop = items.find((i) => i.ruleId === 'redirect-loop');
+    assert.strictEqual(loop.severity, 'error');
+    assert.strictEqual(loop.costsPoints, true);
+
+    // Reach on scored pages only (OV-4).
+    assert.strictEqual(items.find((i) => i.ruleId === 'robots-issue').reach, 'site');
+    assert.strictEqual(items.find((i) => i.ruleId === 'crawl-blocked').ourLimit, true);
+    assert.strictEqual(items.find((i) => i.ruleId === 'page-4xx').ourLimit, true, 'every URL refused us');
+
+    const built = backlog.buildBacklog({ crawl: { internalPages: 5000 }, items });
+    const critical = built.actions.filter((i) => i.severity === 'error' && i.costsPoints !== false && !i.reach?.match(/site|unscored/));
+    assert.deepStrictEqual(critical.map((i) => i.ruleId).sort(), ['broken-internal-links', 'redirect-loop']);
+    assert.strictEqual(built.totals.criticalCosting, 2);
+    assert.ok(!built.actions.some((i) => i.ruleId === 'crawl-blocked' || i.ruleId === 'page-4xx'));
+  } finally {
+    stub.restore();
+    Object.assign(overviewModule, saved);
+  }
+});
+
+section('findingIndex — SEO & GEO and Agent Readiness reach the fix list (OV-1)');
+
+atest('page findings are loaded, and Agent Readiness failures are graded by check weight', async () => {
+  const saved = moduleEvidence.pageRunsForRun;
+  const asked = [];
+  moduleEvidence.pageRunsForRun = async (runId, opts) => {
+    asked.push(opts);
+    if (runId === 'seo') {
+      return [
+        { url: 'https://x.test/a', status: 'completed', score: 40, findings: [{ ruleId: 'seogeo-C1', title: 'Noindex', severity: 'error' }, { ruleId: 'seogeo-B2', title: 'Meta description', severity: 'warning' }] },
+        { url: 'https://x.test/b', status: 'completed', score: 82, findings: [{ ruleId: 'seogeo-B2', title: 'Meta description', severity: 'warning' }] },
+        { url: 'https://x.test/c', status: 'completed', score: null, error: 'The site refused our requests (HTTP 429). Not scored.', findings: [] },
+      ];
+    }
+    return [{
+      url: 'https://x.test/', status: 'completed', score: 54, findings: [
+        { ruleId: 'agent-aibots', title: 'AI bot rules', severity: 'error' },
+        { ruleId: 'agent-linkheaders', title: 'Link headers', severity: 'error' },
+        { ruleId: 'agent-mcp', title: 'MCP server card', severity: 'error' },
+        { ruleId: 'agent-captcha', title: 'CAPTCHA', severity: 'notice' },
+      ],
+    }];
+  };
+  try {
+    const seoMeta = {};
+    const seo = await findingIndex.perPageAdapter('seo_geo', { id: 'seo' }, 10, seoMeta);
+    assert.ok(asked.every((o) => o && o.withFindings === true), 'the findings must be selected');
+    assert.deepStrictEqual(seo.map((i) => i.ruleId).sort(), ['seogeo-B2', 'seogeo-C1']);
+    assert.strictEqual(seo.find((i) => i.ruleId === 'seogeo-B2').pageCount, 2);
+    assert.deepStrictEqual(
+      { audited: seoMeta.auditedPages, capped: seoMeta.cappedPages, refused: seoMeta.refusedPages, status: seoMeta.refusedStatus },
+      { audited: 2, capped: 1, refused: 1, status: 429 },
+    );
+
+    const ar = await findingIndex.perPageAdapter('agent_readiness', { id: 'ar' }, 10, {});
+    const sev = Object.fromEntries(ar.map((i) => [i.ruleId, i.severity]));
+    assert.deepStrictEqual(sev, {
+      'agent-aibots': 'error',        // core access
+      'agent-linkheaders': 'warning', // any site can do it today
+      'agent-mcp': 'notice',          // emerging standard
+      'agent-captcha': 'notice',      // stored below error: kept
+    });
+  } finally {
+    moduleEvidence.pageRunsForRun = saved;
+  }
+});
+
+atest('changes compares page findings, not empty lists', async () => {
+  const saved = moduleEvidence.pageRunsForRun;
+  moduleEvidence.pageRunsForRun = async (runId, opts) => {
+    assert.strictEqual(opts?.withFindings, true);
+    return runId === 'now'
+      ? [{ url: 'https://x.test/a', status: 'completed', findings: [] }]
+      : [{ url: 'https://x.test/a', status: 'completed', findings: [{ ruleId: 'seogeo-A1', title: 'Title' }] }];
+  };
+  try {
+    const delta = await changes.perPageDelta('seo_geo', { id: 'now' }, { id: 'before' });
+    assert.deepStrictEqual(delta.fixed.map((f) => f.ruleId), ['seogeo-A1']);
+  } finally {
+    moduleEvidence.pageRunsForRun = saved;
+  }
+});
+
+atest('the trend reads the quality cards\' own change chips', async () => {
+  const chips = changes.cardChangesFrom([
+    { key: 'technical', label: 'Tech Audit', scored: true, score: 70, change: { direction: 'down', delta: -1 } },
+    { key: 'seo_geo', label: 'SEO & GEO', scored: true, score: 45, blocked: true, change: { direction: 'up', delta: 5 } },
+    { key: 'competitor', label: 'Competitor', scored: true, score: 5, change: { direction: 'up', delta: 2 } },
+    { key: 'hub_spoke', label: 'Hub & Spoke', scored: true, score: 50, change: { direction: null, delta: -9, note: 'Different pages' } },
+  ]);
+  assert.deepStrictEqual(chips.map((c) => [c.moduleKey, c.direction]), [['technical', 'down'], ['hub_spoke', null]]);
+});
+
+(async () => {
+  for (const [name, fn] of asyncTests) {
+    try {
+      await fn();
+      console.log(`  ✓ ${name}`);
+      passed += 1;
+    } catch (e) {
+      console.log(`  ✗ ${name}`);
+      console.log(`      ${e.message}`);
+      failed += 1;
+    }
+  }
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})();

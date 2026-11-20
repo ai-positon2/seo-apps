@@ -15,7 +15,7 @@ const { nameClusters } = require('./llmNaming');
 const { selectHub } = require('./hubSelection');
 const { runDiagnostics } = require('./diagnostics');
 const { assessRelevance } = require('./contentRelevance');
-const { SIMILARITY_THRESHOLD, THIN_WORD_COUNT, STALE_MONTHS } = require('./config');
+const { SIMILARITY_THRESHOLD, THIN_WORD_COUNT, STALE_MONTHS, CLUSTER_HEALTH_VERSION } = require('./config');
 
 function genId(prefix) { return `${prefix}_${crypto.randomBytes(6).toString('hex')}`; }
 
@@ -269,6 +269,10 @@ async function analyzeCrawledPages(crawlResult, project, { onProgress, linkGraph
     // older than this without a topic anchor cannot be trusted to sit on the
     // same topic (topicAnchors.js).
     generatedAt: new Date().toISOString(),
+    // Which cluster health formula every `health` below was computed with
+    // (config.js CLUSTER_HEALTH_VERSION). Health is not recomputed on read, so
+    // a reader explains a score with the formula that made it (HS-02).
+    healthVersion: CLUSTER_HEALTH_VERSION,
     pages: finalPages,
     clusters: finalClusters,
     unassignedPages,

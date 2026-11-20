@@ -93,6 +93,13 @@ module.exports = {
   // construction, so it never varied — and link density became hub <-> spoke
   // linking: a full mesh scored ideal hub-and-spoke linking poorly.
   CLUSTER_HEALTH_WEIGHTS: { hubPresent: 30, hubTermCoverage: 20, hubSpokeLinking: 30, clickDepth: 20 },
+  // The version of the cluster health formula above, stamped on every analysis
+  // (fullAnalysis.js `healthVersion`) and Hub and Spoke run. Health is computed
+  // once, when an analysis is made, so a stored analysis keeps the formula it
+  // was made with: one without the stamp predates it (v1: size 15, full-mesh
+  // density 20, depth 15) and is not explained with this formula (HS-02).
+  // Bump it whenever the weights or their parts change.
+  CLUSTER_HEALTH_VERSION: 2,
   // Hub credit until a person confirms it: a suggested hub (promoted under the
   // score threshold) or a glossary index standing in as one.
   UNVERIFIED_HUB_CREDIT: 0.5,

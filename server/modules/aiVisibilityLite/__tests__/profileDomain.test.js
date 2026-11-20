@@ -19,11 +19,23 @@ test('a domain change flags the profile out of date', () => {
   assert.equal(profileDomain(profile('https://www.position2.com/about')), 'position2.com');
 });
 
-test('the same site under www, a subdomain or another country ending is not', () => {
+test('the same site under www or a subdomain is not', () => {
   assert.equal(profileMatchesDomain(profile('https://joincabinet.com/x'), 'www.joincabinet.com'), true);
   assert.equal(profileMatchesDomain(profile('https://products.eventgroove.com'), 'eventgroove.com'), true);
-  assert.equal(profileMatchesDomain(profile('https://www.nike.in/'), 'www.nike.com'), true);
-  assert.equal(profileMatchesDomain(profile('https://www.nike.co.uk'), 'nike.com'), true);
+  assert.equal(profileMatchesDomain(profile('https://www.eventgroove.com'), 'products.eventgroove.com'), true);
+});
+
+// AV-13: Nike's profile followed the geo-redirect to nike.in and measured India
+// for a US project. Another country ending is another host, so it is stale.
+test('a profile whose source host differs from the primary host is out of date', () => {
+  assert.equal(profileMatchesDomain(profile('https://www.nike.in/'), 'www.nike.com'), false);
+  assert.equal(profileDomain(profile('https://www.nike.in/')), 'nike.in');
+  assert.equal(profileMatchesDomain(profile('https://www.nike.co.uk'), 'nike.com'), false);
+  assert.equal(profileMatchesDomain(profile('https://nike.com.evil.example'), 'nike.com'), false);
+});
+
+test('one source page on the primary host is enough', () => {
+  assert.equal(profileMatchesDomain(profile('https://www.nike.in/', 'https://www.nike.com/about'), 'nike.com'), true);
 });
 
 test('a profile that recorded no sources is never called stale', () => {

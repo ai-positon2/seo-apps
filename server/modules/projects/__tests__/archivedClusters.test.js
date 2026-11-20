@@ -70,18 +70,56 @@ test('with nothing archived, the very same row comes back', async () => {
 
 test('an archived cluster leaves the score, band, counts, findings and notes', async () => {
   const { analysis: filtered, archived } = topics.excludeArchived(analysis, [entry]);
-  const summary = apply.summarize(filtered, archived);
+  const summary = apply.summarize(filtered, archived, analysis);
   assert.equal(summary.matched, 1);
   const out = await apply.applyToRun('p', run, { summary });
   assert.equal(out.score, 81, 'mean of 90 and 71');
+  // HS-11: the score with the archived topic counted travels with it.
+  assert.equal(out.scoreWithArchived, 60, 'mean of 20, 90 and 71');
+  assert.equal(out.pagesAnalyzed, 4);
+  assert.equal(out.clusterCount, 2);
   assert.equal(out.band, '2 clusters · 1 topic archived');
   assert.match(out.score_basis, /1 topic archived for this client, left out$/);
-  assert.equal(out.cardNote, '7 informational page(s) of 30 found · 2 cluster(s), 0 without a hub · 1 topic archived');
+  // HS-12: the page count drops with the archived topic's pages (7 → 4), as
+  // the cluster count does.
+  assert.equal(out.cardNote, '4 informational page(s) of 30 found · 2 cluster(s), 0 without a hub · 1 topic archived');
   assert.match(out.note, /1 topic archived for this client is left out/);
   assert.deepEqual(out.findings, [], 'the gap, orphan, buried and cannibalization findings were all in the archived topic');
   assert.deepEqual(out.counts, { error: 0, warning: 0, notice: 0, info: 0 });
   assert.equal(out.archivedClusterCount, 1);
   assert.equal(run.score, 60, 'the stored row is not mutated');
+});
+
+test('the fresh-analysis note is recounted too (HS-12)', async () => {
+  const { analysis: filtered, archived } = topics.excludeArchived(analysis, [entry]);
+  const summary = apply.summarize(filtered, archived, analysis);
+  const out = await apply.applyToRun('p', {
+    ...run,
+    cardNote: null,
+    note: 'From the Content Architect analysis saved 2026-11-06: 7 page(s), 3 cluster(s), 1 with no hub, 0 unassigned.',
+  }, { summary });
+  assert.match(out.note, /^From the Content Architect analysis saved 2026-11-06: 4 page\(s\), 2 cluster\(s\), 0 with no hub, 0 unassigned\. 1 topic archived/);
+});
+
+test('the Overview card states the counter-figure and what the score covers (HS-11)', async () => {
+  const overview = require('../overview');
+  const { analysis: filtered, archived } = topics.excludeArchived(analysis, [entry]);
+  const out = await apply.applyToRun('p', { ...run, finished_at: '2026-11-16T08:00:00Z' }, { summary: apply.summarize(filtered, archived, analysis) });
+  const module = overview.MODULES.find((m) => m.key === 'hub_spoke');
+  const card = overview.withHubSpokeEvidence(overview.evidenceCard(module, { terminal: out }), out,
+    { pagesAnalyzed: 7, clusterCount: 3, healthVersion: 2, basis: run.score_basis });
+  assert.equal(card.score, 81);
+  assert.equal(card.adjustmentNote, '1 topic archived (81; 60 with them)');
+  assert.equal(card.scoreWithArchived, 60);
+  assert.equal(card.evidenceLine, 'Analysis of 16 Nov · 4 pages in 2 topics', 'the filtered figures, not the stored run’s');
+  // Nothing archived: no note.
+  const plain = overview.withHubSpokeEvidence(overview.evidenceCard(module, { terminal: run }), run, { pagesAnalyzed: 7, clusterCount: 3, healthVersion: 2 });
+  assert.equal(plain.adjustmentNote, undefined);
+});
+
+test('the analysis read on the report carries the score with archived topics too', () => {
+  const { analysis: filtered } = topics.excludeArchived(analysis, [entry]);
+  assert.equal(filtered.meanHealthWithArchived, 60);
 });
 
 test('the full payload is recomputed too, when the row carries one', async () => {

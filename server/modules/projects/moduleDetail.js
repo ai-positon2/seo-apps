@@ -242,10 +242,13 @@ async function crawlReportAccess(crawlRunId, access) {
  */
 async function technicalDetail({ module, projectId, access }) {
   const crawlRuns = await overview.recentCrawlRuns(projectId);
-  const terminal = crawlRuns.find((r) => ['completed', 'stopped'].includes(r.status)) || null;
+  // The crawl the dashboard card is scored from (a newer stopped crawl does not
+  // displace a complete one).
+  const terminal = overview.scoredCrawl(crawlRuns);
   const inFlight = crawlRuns.find((r) => ['queued', 'running', 'paused'].includes(r.status)) || null;
+  const hidden = access?.project ? hiddenChecks.hiddenRuleIds(access.project) : [];
 
-  const [findings, crawlCounts, health] = await Promise.all([
+  const [findings, crawlCounts, health, scoreWithHidden] = await Promise.all([
     terminal ? overview.findingsForRun(terminal.id) : Promise.resolve([]),
     terminal ? overview.internalCounts(terminal.id) : Promise.resolve(null),
     // Without these the card fell back to run.summary.findings, which no run
@@ -254,15 +257,17 @@ async function technicalDetail({ module, projectId, access }) {
     // The dashboard's own cached, time-bounded read (crawlHealthWithin), so the
     // page and the card share one computation and a huge crawl cannot hang it.
     terminal ? overview.crawlHealthWithin(terminal.id) : Promise.resolve(null),
+    // The counter-figure: the same crawl with the hidden checks counted.
+    terminal && hidden.length ? overview.techScoreWithHidden(terminal).catch(() => null) : Promise.resolve(null),
   ]);
   const { htmlPages, affected: affectedPageCounts, pending } = overview.healthInputs(health);
 
   const internalPages = crawlCounts ? crawlCounts.pages : null;
   const probes = crawlCounts ? crawlCounts.probes : 0;
-  const hidden = access?.project ? hiddenChecks.hiddenRuleIds(access.project) : [];
   const built = overview.withHiddenChecks(
     overview.technicalCard(crawlRuns, findings, internalPages, htmlPages, [], affectedPageCounts, probes),
     hidden,
+    { scoreWithHidden },
   );
   const card = pending ? overview.healthPendingCard(built) : built;
   // The card's tallies, which leave the client's hidden checks out; the run's

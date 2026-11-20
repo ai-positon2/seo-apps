@@ -169,3 +169,79 @@ test('the "Open …" link goes to the module card’s own report when the overvi
   assert.strictEqual(nextRoute('tech', {}), '/crawl-scope');
   assert.strictEqual(nextRoute('aivisLite', {}), '/ai-visibility-lite');
 });
+
+// ── The explanations say what the code does (score audit plan 3.8) ──────────
+
+test('the overview verdict explains the rules it is settled by (OV-13)', () => {
+  const e = resolveExplainer('exec', {});
+  assert.match(e.good, /In good shape/);
+  assert.doesNotMatch(e.good, /Healthy/);
+  assert.match(e.calc, /Not enough evidence: fewer than two of the four quality areas/);
+  assert.match(e.calc, /5 points or more/);
+  assert.match(e.calc, /30% or more of the audited pages/);
+  assert.match(e.calc, /under 40/);
+  assert.match(e.calc, /80\+ In good shape, 60–79 Worth attention, below 60 Below where it should be/);
+  assert.doesNotMatch(e.calc, /most serious problem found in any audit/);
+  assert.doesNotMatch(resolveExplainer('priorities', {}).s, /across every audit/);
+  assert.doesNotMatch(resolveExplainer('trend', {}).calc, /Only pages checked in both audits/);
+});
+
+test('Tech Audit copy names the scored pages, the site charge and the fix ranking (TA-10/11/12)', () => {
+  const health = resolveExplainer('t_health', { htmlCount: 2663 });
+  assert.match(health.s, /2xx HTML pages/);
+  assert.match(health.calc, /site-level charge/);
+  assert.match(health.calc, /5 per kind of error and 2 per kind of warning for site-wide problems and resource files/);
+  assert.match(resolveExplainer('m_technical', {}).calc, /site-level charge/);
+  assert.match(resolveExplainer('t_first', {}).calc, /points each fix would win back/);
+  const legend = resolveLegend('tech', {}).find((r) => r.term === 'Site health');
+  assert.doesNotMatch(legend.ex, /per notice/);
+});
+
+test('SEO & GEO bands start at 80 and the GEO hold is a rule-based check (SG-10)', () => {
+  for (const key of ['m_seogeo', 'g_seo', 'g_geo']) {
+    assert.doesNotMatch(resolveExplainer(key, {}).good, /75/, key);
+    assert.match(resolveExplainer(key, {}).good, /80 or above/, key);
+  }
+  assert.match(resolveExplainer('g_geo', {}).calc, /rule-based check/);
+  assert.doesNotMatch(resolveExplainer('g_geo', {}).calc, /the engines report/);
+});
+
+test('AI Visibility says the figure pools recent runs (AV-10)', () => {
+  const e = resolveExplainer('m_aivis', {});
+  assert.match(e.calc, /up to 6 recent runs/);
+  assert.doesNotMatch(e.src, /Latest AI Visibility run/);
+});
+
+test('Agent Readiness: 80+ is not "emerging protocols adopted", and the check count is real (AR-11/12)', () => {
+  for (const key of ['m_agent', 'a_score']) {
+    const e = resolveExplainer(key, {});
+    assert.match(e.good, /worth 10 points, so a site can score 80\+ with none of them/, key);
+    assert.doesNotMatch(e.good, /ready for the agent protocols now emerging/, key);
+    assert.doesNotMatch(e.src, /Live scan/, key);
+  }
+  const card = resolveExplainer('m_agent', {});
+  assert.doesNotMatch(card.calc, /Up to 23 checks/);
+  assert.match(card.calc, /15 or 16 in all/);
+  const dated = resolveExplainer('m_agent', { module: { key: 'agent_readiness', updatedAt: '2026-10-09T10:00:00Z', scoreBasis: 'Re-weighted from stored checks' } });
+  assert.match(dated.src, /Agent Readiness scan on 9 Oct/);
+  assert.match(dated.src, /re-weighted to today’s scoring, not re-checked/);
+});
+
+test('Competitor Research is context, not a grade (CR-6), with one rounding (CR-12)', () => {
+  const e = resolveExplainer('m_competitor', {});
+  assert.match(e.good, /no pass mark/);
+  assert.doesNotMatch(`${e.s} ${e.why} ${e.good}`, /market share|100% or more/);
+  assert.doesNotMatch(e.next.label, /where the gap is/);
+  assert.strictEqual(
+    competitiveScoreSentence({ score: 0, ratio: 0.0012, strongestDomain: 'rival.com' }),
+    'Your search traffic is 0.1% of rival.com’s, the strongest competitor tracked.',
+  );
+});
+
+test('Hub and Spoke quotes the current formula only for an analysis scored with it (HS-02)', () => {
+  const older = resolveExplainer('m_hub', { module: { key: 'hub_spoke' } });
+  assert.match(older.calc, /earlier method; re-run for the current one/);
+  assert.doesNotMatch(older.calc, /a hub page 30/);
+  const current = resolveExplainer('m_hub', { module: { key: 'hub_spoke', methodVersion: 2 } });
+  assert.match(current.calc, /a hub page 30/);
+});

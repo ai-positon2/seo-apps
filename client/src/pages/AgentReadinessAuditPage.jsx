@@ -723,9 +723,22 @@ function CheckRow({ check, open, onToggle, isLast }) {
   );
 }
 
-// ─── SkeletonLine component ───────────────────────────────────────────────────
-function SkeletonLine({ w = '100%' }) {
-  return <div style={{ height: 13, background: 'var(--border)', borderRadius: 4, marginBottom: 7, width: w }} />;
+// ─── Whether a stored AI brief may be shown ──────────────────────────────────
+//
+// Briefs are written once, at run time, and never regenerated. One written
+// from checks scored by older rules, or from a page the site refused (a 429
+// read as "locked out of AI-driven discovery"), says what the evidence does not
+// (AR-2), so it is held back until the next audit rewrites it.
+const REFUSED_STATUS = /\b(401|403|429)\b|no response|refused/i;
+function briefIsStale(result) {
+  if (!result) return false;
+  if (result.blocked) return true;
+  if (Array.isArray(result.olderRules) && result.olderRules.length > 0) return true;
+  if (result.reconciled === true) return true;
+  // A report the server already reconciled marks its not-re-checked checks.
+  if ([...(result.checks || []), ...(result.onPageChecks || [])].some((c) => c?.olderRule)) return true;
+  return (result.checks || []).some((c) => c?.id === 'robots' && c.status !== 'pass'
+    && REFUSED_STATUS.test(String(c.tech || c.detail || '')));
 }
 
 // ─── Main page component ──────────────────────────────────────────────────────
@@ -1018,6 +1031,8 @@ export default function AgentReadinessAuditPage() {
   }, [allChecks, filterCat, sortMode]);
 
   // Detect if all agentic protocol checks are failing
+  const briefStale = briefIsStale(result);
+
   const agenticAllFailing = useMemo(() => {
     if (allChecks.length === 0) return false;
     return AGENTIC_PROTOCOL_IDS.every(id => {
@@ -1399,7 +1414,7 @@ export default function AgentReadinessAuditPage() {
                       </span>
                       <InfoDot explainKey="a_brief" ctx={explainCtx} />
                     </span>
-                    {result.cmoBrief && (
+                    {result.cmoBrief && !briefStale && (
                       <button type="button" onClick={shareSummary} className="ara-share-btn"
                         style={{ fontSize: 11, color: 'var(--primary-text)', background: 'transparent', border: '1px solid var(--primary)', borderRadius: 6, padding: '4px 10px', cursor: 'pointer' }}>
                         {sharedBrief ? '✓ Link copied!' : 'Share summary'}
@@ -1418,14 +1433,23 @@ export default function AgentReadinessAuditPage() {
                       {result.olderRulesPoints ? `The score may be up to ${result.olderRulesPoints} points low.` : ''}
                     </div>
                   )}
-                  {result.cmoBrief ? (
+                  {/* A stored brief written from older rules or from a refused
+                      page states things the evidence does not support ("invisible
+                      to AI agents" from a 429), and briefs are never regenerated
+                      (AR-2). It is not shown; the report says it will be rewritten.
+                      The result is only set once an audit has finished, so no
+                      brief means none was written — not one still on its way
+                      (AR-15). */}
+                  {result.cmoBrief && !briefStale ? (
                     <BriefView brief={result.cmoBrief} cats={result.cats} checks={allChecks} />
                   ) : (
-                    <div>
-                      <SkeletonLine w="55%" />
-                      <div style={{ height: 8 }} />
-                      <SkeletonLine w="100%" /><SkeletonLine w="90%" /><SkeletonLine w="70%" />
-                      <div {...HIDE} style={{ fontSize: 12, color: 'var(--text-3)', marginTop: 8 }}>Executive Summary unavailable (check OPENAI_API_KEY)</div>
+                    <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--text-2)' }}>
+                      {result.cmoBrief
+                        ? 'This summary will be rewritten on the next audit.'
+                        : 'No summary stored for this audit.'}
+                      {!result.cmoBrief && (
+                        <div {...HIDE} style={{ fontSize: 12, color: 'var(--text-3)', marginTop: 6 }}>Executive Summary unavailable (check OPENAI_API_KEY)</div>
+                      )}
                     </div>
                   )}
                 </div>

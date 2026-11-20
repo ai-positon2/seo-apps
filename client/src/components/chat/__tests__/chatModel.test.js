@@ -45,7 +45,10 @@ test('starter questions are worded for the screen', () => {
     // The wording explainer titles produced when dropped into a sentence.
     assert.ok(!/^How is the (where you stand|topic clusters|ai) /.test(starterQuestions(screen)[0]), screen);
   }
-  assert.match(starterQuestions('overview')[0], /overall score/);
+  // OV-14: the Overview shows no composite, so no starter asks how it is calculated.
+  assert.doesNotMatch(starterQuestions('overview').join(' '), /overall score/);
+  assert.doesNotMatch(starterQuestions('aivisLite')[0], /score/);
+  assert.doesNotMatch(starterQuestions('comp')[0], /score/);
   assert.match(starterQuestions(null)[0], /overall state of this project/);
 });
 

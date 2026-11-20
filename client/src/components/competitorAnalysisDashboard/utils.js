@@ -59,9 +59,53 @@ export function unlessFailed(errorKey, valueFn) {
   return (d) => ((d?.fetchErrors || []).includes(errorKey) ? null : valueFn(d));
 }
 
+// Organic traffic as a figure, or null. A 0 is Semrush having no estimate for
+// the domain, not a site nobody visits (CR-5): drawn as a figure it made
+// Cabinet "#1 of 2 · 2.0× vs. median" under a card saying "not measured".
+// Older snapshots stored that 0; a failed call is named in fetchErrors.
+export const trafficOf = unlessFailed('domainRank', (d) => {
+  const v = Number(d?.domainRank?.organicTraffic);
+  return d?.domainRank?.organicTraffic !== null && d?.domainRank?.organicTraffic !== undefined
+    && Number.isFinite(v) && v > 0 ? v : null;
+});
+
+// The one "median" on the tab (CR-13): the middle of the tracked RIVALS'
+// figures, the client left out. The KPI tiles used every measured domain with
+// the client in it while the market-position line used rivals only, so one
+// tab read Nike at 11.6× and 16× "the median".
+export function medianOf(values) {
+  const sorted = (values || []).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+// A share of another site's traffic as the market-position card prints it:
+// one decimal under 10% ("0.1%"), whole numbers above ("906%").
+export function sharePct(ratio) {
+  if (!Number.isFinite(ratio)) return '—';
+  const pct = ratio * 100;
+  return `${pct < 10 ? Math.round(pct * 10) / 10 : Math.round(pct).toLocaleString()}%`;
+}
+
+// The sentence under the big number, with the big number's own rounding
+// (CR-12): it said "0%" under a headline of "0.1%". A rival with no traffic
+// figure is "no Semrush data", never a lead.
+export function marketPositionSentence(ts) {
+  if (!ts) return 'Not measured yet: this needs traffic figures for this site and at least one competitor.';
+  const rival = ts.strongestDomain || 'the strongest competitor';
+  if (ts.ratio === null && ts.aheadOfAll) {
+    return 'No tracked competitor has a Semrush traffic figure, so there is nothing to compare against.';
+  }
+  if (!Number.isFinite(ts.ratio)) return null;
+  if (ts.ratio > 1) return `You’re ahead of ${rival}, the strongest competitor tracked: ${sharePct(ts.ratio)} of its search traffic.`;
+  if (ts.ratio === 1) return `You’re level with ${rival}, the strongest competitor tracked.`;
+  return `Your search traffic is ${sharePct(ts.ratio)} of ${rival}’s, the strongest competitor tracked.`;
+}
+
 // Client-centric stat used by the KPI scorecard strip: the client's rank
 // among the MEASURED domains for this metric, plus how it compares to the
-// leader and to the set's median. A competitor with no figure is left out of
+// leader and to the median rival. A competitor with no figure is left out of
 // the ranking and counted in `unmeasured` — as a 0 it pushed the client up
 // ("#1 of 4" over a rival whose numbers never loaded).
 export function computeClientStat(domains, valueFn) {
@@ -78,10 +122,7 @@ export function computeClientStat(domains, valueFn) {
   const rank = sorted.findIndex((v) => v.id === client.domain) + 1;
   const clientValue = Number(valueFn(client));
   const leaderValue = sorted[0]?.value || 0;
-  const mid = Math.floor(sorted.length / 2);
-  const medianValue = sorted.length % 2
-    ? sorted[mid].value
-    : (sorted[mid - 1].value + sorted[mid].value) / 2;
+  const medianValue = medianOf(values.filter((v) => v.id !== client.domain).map((v) => v.value)) ?? 0;
   return { clientValue, rank, total: measured.length, unmeasured, leaderValue, medianValue, isLeader: rank === 1 };
 }
 

@@ -984,7 +984,8 @@ function htmlTable(headers, rows, { className = '' } = {}) {
 // dashboard (insights/executive.js's HEALTHY_AT/WATCH_AT bands).
 const TONE = { risk: '#B3261E', warn: '#9A6B00', good: '#1F6F5C', neutral: '#5B5B63' };
 const VERDICT_TONE = {
-  at_risk: TONE.risk, needs_attention: TONE.warn, healthy: TONE.good, not_measured: TONE.neutral,
+  action_needed: TONE.risk, at_risk: TONE.risk, needs_attention: TONE.warn, healthy: TONE.good,
+  not_measured: TONE.neutral, not_enough_evidence: TONE.neutral,
   // The site refused our checks; the crawl's costing is still being added up.
   blocked: TONE.risk, pending: TONE.neutral,
 };

@@ -35,7 +35,7 @@ function section(title) { console.log(`\n${title}`); }
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
-const MODULE_KEYS = ['technical', 'hub_spoke', 'competitor', 'seo_geo', 'on_page', 'ai_visibility'];
+const MODULE_KEYS = ['technical', 'hub_spoke', 'competitor', 'seo_geo', 'agent_readiness', 'ai_visibility'];
 
 /** Six module cards, all measured, scoring `score` unless overridden. */
 function modules(overrides = {}) {
@@ -158,35 +158,70 @@ test('reach is counted in pages and labelled as such', () => {
 
 section('An error outranks a good mean');
 
-test('a high composite does not become "healthy" while errors are open', () => {
-  // A mean hides a broken thing. 84 out of 100 with eleven pages returning 5xx
-  // is not a healthy site, and saying so would be worse than saying nothing.
+test('a high average does not become "healthy" while errors cost real points', () => {
+  // A mean hides a broken thing. 84 out of 100 with eleven pages losing points
+  // to errors is not a healthy site, and saying so would be worse than saying nothing.
+  const built = backlogOf([{ severity: 'error', pages: somePages(11) }]);
+  built.totals.impact = { technical: { errorPoints: 12, errorPages: 11, scoredPages: 180 } };
   const s = executive.buildExecutiveSummary({
-    overview: overview({ value: 84 }),
-    backlog: backlogOf([{ severity: 'error', pages: somePages(11) }]),
+    overview: overview({ mods: modules({ technical: { score: 84 } }), value: 84 }),
+    backlog: built,
   });
-  assert.strictEqual(s.verdict.state, 'at_risk');
+  assert.strictEqual(s.verdict.state, 'action_needed');
   assert.match(s.verdict.headline, /action needed/i);
+  // The size is stated, not a count of rules.
+  assert.match(s.verdict.sentence, /^Errors cost 12 points of Tech Audit health across 6% of audited pages \(11 pages of 180\)/);
+  assert.deepStrictEqual(s.verdict.setBy, ['technical']);
   // The composite is a mean the dashboard no longer shows, so it is not quoted.
   assert.doesNotMatch(s.verdict.sentence, /out of 100/);
 });
 
-test('"in good shape" requires both a high score and no errors', () => {
+test('one small error no longer makes a good site "Action needed" (OV-5)', () => {
+  // Englert: Tech 94, SEO & GEO 91, Agent Readiness 84 read "Action needed"
+  // over two duplicate pages. The size decides, not the presence.
+  const built = backlogOf([{ severity: 'error', pages: somePages(2) }]);
+  built.totals.impact = { technical: { errorPoints: 0.4, errorPages: 2, scoredPages: 255 } };
+  const s = executive.buildExecutiveSummary({
+    overview: overview({ mods: modules({ technical: { score: 94 }, seo_geo: { score: 91 }, agent_readiness: { score: 84 }, hub_spoke: { score: 80 } }) }),
+    backlog: built,
+  });
+  assert.strictEqual(s.verdict.state, 'healthy');
+  assert.match(s.verdict.sentence, /Errors cost under 1 point of Tech Audit health/);
+  // Still the box's figure: one critical issue is listed.
+  assert.strictEqual(s.issues.critical, 1);
+});
+
+test('"in good shape" needs an average of 80 and nothing costing much', () => {
   const s = executive.buildExecutiveSummary({
     overview: overview({ value: 88 }),
     backlog: backlogOf([{ severity: 'warning', pages: somePages(2) }]),
   });
   assert.strictEqual(s.verdict.state, 'healthy');
-  assert.doesNotMatch(s.verdict.sentence, /out of 100/);
+  assert.match(s.verdict.sentence, /average 80\/100/);
 });
 
-test('a low score with no errors reads as below par, not as broken', () => {
+test('a low average with no errors reads as below par, not as broken', () => {
   const s = executive.buildExecutiveSummary({
-    overview: overview({ value: 41 }),
+    overview: overview({ mods: modules({ technical: { score: 45 }, seo_geo: { score: 52 }, agent_readiness: { score: 48 }, hub_spoke: { score: 55 } }) }),
     backlog: backlogOf([{ severity: 'notice', pages: somePages(5) }]),
   });
   assert.strictEqual(s.verdict.state, 'needs_attention');
+  assert.strictEqual(s.verdict.headline, 'Below where it should be');
+  // The module that set the band is named.
+  assert.match(s.verdict.sentence, /average 50\/100.*technical sets the band, at 45\/100/);
   assert.doesNotMatch(s.verdict.sentence, /costing this site search visibility/i);
+});
+
+test('the middle band names the module that set it, Agent Readiness included', () => {
+  // Centered Health: Tech 88, SEO & GEO 89, Agent Readiness 44 read "Worth
+  // attention" with no module named (OV-11).
+  const s = executive.buildExecutiveSummary({
+    overview: overview({ mods: modules({ technical: { score: 88 }, seo_geo: { score: 89 }, agent_readiness: { score: 44, label: 'Agent Readiness' }, hub_spoke: { score: 80 } }) }),
+    backlog: backlogOf([{ severity: 'warning', pages: somePages(3) }]),
+  });
+  assert.strictEqual(s.verdict.state, 'needs_attention');
+  assert.strictEqual(s.verdict.headline, 'Worth attention');
+  assert.match(s.verdict.sentence, /Agent Readiness sets the band, at 44\/100/);
 });
 
 test('the bands match the ones the dashboard already colours by', () => {
@@ -282,7 +317,7 @@ test('a module that never ran is named in the caveats', () => {
 });
 
 test('a failed module is reported as failed, not as covered', () => {
-  const mods = modules({ on_page: { status: 'failed', scored: false, score: null, label: 'On-Page' } });
+  const mods = modules({ agent_readiness: { status: 'failed', scored: false, score: null, label: 'On-Page' } });
   const s = executive.buildExecutiveSummary({
     overview: overview({ mods, scoredModules: 5, status: 'partial' }),
     backlog: backlogOf([]),
@@ -432,7 +467,7 @@ section('The weakest area, and the issue mix');
 
 test('the weakest scored module is named, and percentage modules never are', () => {
   const mods = modules({
-    on_page: { score: 22, label: 'Agent Readiness' },
+    agent_readiness: { score: 22, label: 'Agent Readiness' },
     // A traffic share of 5% is context, not a 5/100 grade.
     competitor: { score: 5, label: 'Competitor Research', metric: { value: 5.4, display: '5.4%', unit: 'of x.com’s traffic' } },
   });
@@ -440,14 +475,17 @@ test('the weakest scored module is named, and percentage modules never are', () 
     overview: overview({ mods }),
     backlog: backlogOf([{ severity: 'error', pages: somePages(3) }]),
   });
-  assert.match(s.verdict.sentence, /Agent Readiness is the weakest area, at 22\/100/);
-  assert.strictEqual(s.areas[0].key, 'on_page');
+  // Under 40 is "Action needed" in its own right, and Agent Readiness can be
+  // the module that sets it (it is in the average at equal weight).
+  assert.strictEqual(s.verdict.state, 'action_needed');
+  assert.match(s.verdict.sentence, /^Agent Readiness scores 22\/100\./);
+  assert.strictEqual(s.areas[0].key, 'agent_readiness');
   assert.ok(!s.areas.some((a) => a.key === 'competitor'));
   assert.deepStrictEqual(s.market.map((m) => m.display), ['5.4%']);
 });
 
 test('a module scoring below par takes a place in the top three', () => {
-  const mods = modules({ on_page: { score: 22, label: 'Agent Readiness' } });
+  const mods = modules({ agent_readiness: { score: 22, label: 'Agent Readiness' } });
   const s = executive.buildExecutiveSummary({
     overview: overview({ mods }),
     backlog: backlogOf([
@@ -459,7 +497,7 @@ test('a module scoring below par takes a place in the top three', () => {
   assert.strictEqual(s.priorities.length, 3);
   const area = s.priorities.find((p) => p.kind === 'area');
   assert.ok(area, 'the weakest area is missing from the priorities');
-  assert.strictEqual(area.moduleKey, 'on_page');
+  assert.strictEqual(area.moduleKey, 'agent_readiness');
   // Below 40 it is as serious as an error, so it ranks with them.
   assert.strictEqual(area.severity, 'error');
   assert.ok(!s.priorities.some((p) => p.severity === 'notice'), 'the area should replace the least serious item');
@@ -514,6 +552,160 @@ test('it survives a completely empty input rather than throwing', () => {
   assert.strictEqual(s.verdict.state, 'not_measured');
   assert.strictEqual(s.priorities.length, 0);
   assert.strictEqual(s.confidence.modulesTotal, 0);
+});
+
+// ── 9. The verdict, branch by branch (scoring plan 4.2) ─────────────────────
+
+section('The verdict: blocked → not enough evidence → action needed → bands');
+
+const daysAgo = (n) => new Date(Date.now() - n * 24 * 60 * 60 * 1000).toISOString();
+const withImpact = (built, impact) => ({ ...built, totals: { ...built.totals, impact } });
+
+test('blocked is decided from data, not from card text (OV-8)', () => {
+  // 8x8: SEO & GEO 45 and Agent Readiness 11 were scored off HTTP 429 pages.
+  const mods = modules({
+    seo_geo: { score: 45, blocked: true, blockedStatus: 429, label: 'SEO & GEO' },
+    agent_readiness: { score: 11, label: 'Agent Readiness' },
+    technical: { scored: false, score: null, label: 'Tech Audit' },
+    hub_spoke: { scored: false, score: null },
+  });
+  const built = withImpact(backlogOf([{ severity: 'error', pages: somePages(1) }]), {
+    // Every Agent Readiness page was refused: no card text says so.
+    agent_readiness: { auditedPages: 0, refusedPages: 1, refusedStatus: 429 },
+    technical: { crawlBlocked: true, scoredPages: 0 },
+  });
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: built });
+  assert.strictEqual(s.verdict.state, 'blocked');
+  assert.match(s.verdict.sentence, /HTTP 429/);
+  // Out of the areas ("Needs work"), the priorities and the audit count.
+  assert.ok(!s.areas.some((a) => a.key === 'seo_geo' || a.key === 'agent_readiness'));
+  assert.ok(!s.priorities.some((p) => p.moduleKey === 'seo_geo' || p.moduleKey === 'agent_readiness'));
+  assert.ok(s.confidence.blocked.some((m) => m.key === 'seo_geo'));
+  assert.ok(s.confidence.blocked.some((m) => m.key === 'technical'), 'a crawl that found itself blocked and scored nothing');
+  assert.strictEqual(s.confidence.modulesCovered, 3, 'Hub & Spoke, Competitor and AI Visibility only');
+});
+
+test('one refused module leaves the verdict, not the whole site', () => {
+  const mods = modules({
+    agent_readiness: { score: 11, blocked: true, blockedStatus: 429, label: 'Agent Readiness' },
+    technical: { score: 90, label: 'Tech Audit' }, seo_geo: { score: 88 }, hub_spoke: { score: 82 },
+  });
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: backlogOf([]) });
+  assert.strictEqual(s.verdict.state, 'healthy', 'Agent Readiness 11 read off a 429 is not "under 40"');
+  assert.match(s.verdict.sentence, /Agent Readiness could not read the site \(HTTP 429\), so it is left out\./);
+  assert.match(s.verdict.sentence, /3 of 4 areas measured\./);
+});
+
+test('the refusal sentence on a card is still a fallback', () => {
+  const blocked = executive.siteBlocked([{ key: 'seo_geo', label: 'SEO & GEO', status: 'completed', detail: 'The site refused our requests (HTTP 403). Not scored.' }]);
+  assert.deepStrictEqual(blocked, { status: 403, modules: ['SEO & GEO'], keys: ['seo_geo'] });
+});
+
+test('fewer than two quality scores is not enough evidence', () => {
+  const mods = modules({ seo_geo: { scored: false, score: null }, agent_readiness: { scored: false, score: null }, hub_spoke: { scored: false, score: null } });
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: backlogOf([{ severity: 'error', pages: somePages(4) }]) });
+  assert.strictEqual(s.verdict.state, 'not_enough_evidence');
+  assert.match(s.verdict.sentence, /Only one area has a score/);
+  assert.match(s.verdict.sentence, /1 of 4 areas measured\./);
+});
+
+test('every score older than 60 days is not enough evidence', () => {
+  const old = daysAgo(75);
+  const mods = modules(Object.fromEntries(MODULE_KEYS.map((k) => [k, { updatedAt: old }])));
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: backlogOf([]) });
+  assert.strictEqual(s.verdict.state, 'not_enough_evidence');
+  assert.match(s.verdict.sentence, /over 60 days old/);
+});
+
+test('scores over 28 days old say how old, beside the verdict', () => {
+  const mods = modules(Object.fromEntries(MODULE_KEYS.map((k) => [k, { updatedAt: daysAgo(40) }])));
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: backlogOf([]) });
+  assert.strictEqual(s.verdict.state, 'healthy');
+  assert.match(s.verdict.sentence, /Scores are 40 days old\.$/);
+  assert.strictEqual(s.verdict.oldestScoreDays, 40);
+});
+
+test('a blocking cap on 30% of SEO & GEO pages is action needed', () => {
+  const built = withImpact(backlogOf([{ severity: 'error', pages: somePages(4) }]), {
+    seo_geo: { auditedPages: 10, cappedPages: 4 },
+  });
+  const s = executive.buildExecutiveSummary({ overview: overview(), backlog: built });
+  assert.strictEqual(s.verdict.state, 'action_needed');
+  assert.match(s.verdict.sentence, /caps 40% of the SEO & GEO pages audited \(4 of 10\)/);
+  // Below the share it is not.
+  const fewer = withImpact(backlogOf([{ severity: 'error', pages: somePages(2) }]), { seo_geo: { auditedPages: 10, cappedPages: 2 } });
+  assert.notStrictEqual(executive.buildExecutiveSummary({ overview: overview(), backlog: fewer }).verdict.state, 'action_needed');
+});
+
+test('the verdict says "Action needed" in its own state, never "at_risk" (OV-15)', () => {
+  const built = withImpact(backlogOf([{ severity: 'error', pages: somePages(9) }]), { technical: { errorPoints: 8, errorPages: 9, scoredPages: 100 } });
+  const s = executive.buildExecutiveSummary({ overview: overview(), backlog: built });
+  assert.strictEqual(s.verdict.state, 'action_needed');
+  assert.doesNotMatch(JSON.stringify(s.verdict), /at_risk|At risk/);
+});
+
+test('a card that needs a re-run is not covered and not averaged (OV-12)', () => {
+  const mods = modules({ hub_spoke: { scored: true, score: 20, needsRerun: true, label: 'Hub & Spoke' } });
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: backlogOf([]) });
+  assert.ok(!s.areas.some((a) => a.key === 'hub_spoke'));
+  assert.strictEqual(s.verdict.state, 'healthy', 'its 20 would have been "under 40"');
+  assert.strictEqual(s.confidence.modulesCovered, MODULE_KEYS.length - 1);
+  assert.ok(s.confidence.caveats.some((c) => /Hub & Spoke needs a re-run.*covers 3 of 4 areas/.test(c)));
+});
+
+test('while Tech Audit re-crawls, the verdict says which crawl it uses (OV-9)', () => {
+  const mods = modules({ technical: { status: 'running', scored: false, score: null } });
+  const built = backlogOf([]);
+  built.totals.crawledAt = '2026-10-09T12:00:00Z';
+  const s = executive.buildExecutiveSummary({ overview: overview({ mods }), backlog: built });
+  assert.match(s.verdict.sentence, /Tech Audit is re-crawling, so this uses the crawl of 9 Oct\./);
+  assert.ok(s.confidence.caveats.some((c) => /re-crawling.*crawl of 9 Oct/.test(c)));
+});
+
+test('the issue box counts what the sentence counts, and lists no-impact apart (OV-6)', () => {
+  const built = backlogModule.buildBacklog({
+    crawl: { internalPages: 100 },
+    items: [
+      { key: 't:a', moduleKey: 'technical', moduleLabel: 'Tech Audit', title: 'Costing error', severity: 'error', costsPoints: true, reach: 'scored', pages: somePages(3), pageCount: 3 },
+      { key: 't:b', moduleKey: 'technical', moduleLabel: 'Tech Audit', title: 'Free error', severity: 'error', costsPoints: false, reach: 'scored', pages: somePages(40), pageCount: 40 },
+      { key: 't:c', moduleKey: 'technical', moduleLabel: 'Tech Audit', title: 'Site-wide', severity: 'error', costsPoints: true, reach: 'site', pages: [], pageCount: 0 },
+      { key: 't:d', moduleKey: 'technical', moduleLabel: 'Tech Audit', title: 'Warning', severity: 'warning', costsPoints: true, reach: 'scored', pages: somePages(5), pageCount: 5 },
+    ],
+  });
+  const s = executive.buildExecutiveSummary({ overview: overview(), backlog: { actions: built.actions, totals: built.totals } });
+  assert.strictEqual(s.issues.critical, 1);
+  assert.strictEqual(s.issues.important, 1);
+  assert.strictEqual(s.issues.listedNoImpact, 1);
+  assert.strictEqual(s.issues.siteWide, 1);
+  assert.strictEqual(s.issues.minor, 1, 'the site-wide charge');
+  assert.strictEqual(s.issues.pagesWithCritical, 3, 'not the 40 pages of the free error');
+});
+
+section('The trend follows the cards (OV-7)');
+
+test('the trend never says "Improving" against the cards\' arrows', () => {
+  // Nike: one Competitor keyword "resolved", Hub & Spoke ▼28 on its card.
+  const t = executive.summariseTrend({
+    modules: [
+      { moduleKey: 'competitor', state: 'compared', fixed: [{ ruleId: 'kw' }], appeared: [], notRechecked: [], score: { delta: 3 } },
+      { moduleKey: 'seo_geo', state: 'compared', fixed: [{ ruleId: 'a' }], appeared: [], notRechecked: [], score: { delta: -10 } },
+    ],
+    cardChanges: [
+      { moduleKey: 'hub_spoke', direction: 'down', delta: -28 },
+      { moduleKey: 'seo_geo', direction: null, delta: -10, note: 'Scoring method updated' },
+      { moduleKey: 'technical', direction: null, delta: 2, note: 'Page budget changed' },
+    ],
+  });
+  assert.strictEqual(t.direction, 'worse');
+  assert.strictEqual(t.fixed, 0, 'a Competitor keyword is not a site fix, and SEO & GEO is not comparable');
+  assert.strictEqual(t.scoresDown, 1);
+  assert.strictEqual(t.scoresUp, 0);
+});
+
+test('Tech Audit counts in the trend through its chip', () => {
+  const t = executive.summariseTrend({ modules: [], cardChanges: [{ moduleKey: 'technical', direction: 'up', delta: 4 }] });
+  assert.strictEqual(t.state, 'compared');
+  assert.strictEqual(t.direction, 'better');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

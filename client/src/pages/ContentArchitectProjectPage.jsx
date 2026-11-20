@@ -19,6 +19,7 @@ import { projectsApi } from '../lib/projectsApi';
 import { matchClientSlug, KB_CLIENT_SLUGS } from '../lib/clientMatch';
 import { HIDE } from '../components/minimal/hide';
 import { withClusterArchived, withTopicRestored, archivedScoreNote } from '../lib/archivedTopics';
+import { isCurrentHubMethod, EARLIER_HUB_METHOD_TEXT } from '../components/home/cardEvidence';
 
 const DISCOVER_STEPS = [
   { id: 'sitemap', label: 'Find sitemap' },
@@ -322,11 +323,11 @@ export default function ContentArchitectProjectPage() {
   // Archive / restore a topic for this client. The report changes at once and
   // is reloaded from the server once it answers; on an error it goes back to
   // exactly what it was.
-  async function archiveTopic(cluster) {
+  async function archiveTopic(cluster, reason = null) {
     const before = analysis;
     setAnalysis((prev) => withClusterArchived(prev, cluster));
     try {
-      await projectsApi.archiveCluster(project.platformProjectId, cluster.id);
+      await projectsApi.archiveCluster(project.platformProjectId, cluster.id, reason || null);
       const full = await ca.getFullAnalysis(id).catch(() => null);
       if (full) setAnalysis(full);
       toast.add({ title: 'Topic archived', description: `“${cluster.name}” is left out of the Hub & Spoke score and lists.` });
@@ -401,6 +402,23 @@ export default function ContentArchitectProjectPage() {
   const selectionSummary = analysis?.selection?.summary || null;
   // "2 topics archived — excluded from this score", when the client archived any.
   const archivedNote = archivedScoreNote(analysis);
+  // The figure with the archived topics counted, beside the one without
+  // (HS-11): "74 (69 including 3 archived topics)". Only when every archived
+  // topic in this analysis still carries its health; otherwise the note alone.
+  const archivedIn = (analysis?.archivedClusters || []).filter((a) => a.inAnalysis);
+  const withArchived = archivedIn.length && archivedIn.every((a) => Number.isFinite(a.health)) && analysis?.clusters
+    ? Math.round(
+      (analysis.clusters.reduce((sum, c) => sum + (c.health || 0), 0) + archivedIn.reduce((sum, a) => sum + a.health, 0))
+        / (analysis.clusters.length + archivedIn.length),
+    )
+    : null;
+  const archivedFigure = withArchived !== null
+    ? `${meanHealth} (${withArchived} including ${archivedIn.length} archived topic${archivedIn.length === 1 ? '' : 's'})`
+    : null;
+  // Which formula scored this analysis (HS-02). Every analysis saved before the
+  // stamp used the earlier method, so the current weights are quoted only for
+  // one stamped with them.
+  const currentMethod = isCurrentHubMethod(analysis?.healthVersion ?? analysis?.methodVersion ?? analysis?.meta?.methodVersion);
 
   return (
     <div style={{ maxWidth: 1000, margin: '0 auto' }}>
@@ -545,7 +563,7 @@ export default function ContentArchitectProjectPage() {
                         Hub &amp; spoke health
                       </span>
                       <InfoTip label="How hub and spoke health is scored">
-                        <HealthExplainer meanHealth={meanHealth} clusterCount={analysis.clusters.length} unassigned={analysis.unassignedPages.length} archivedNote={archivedNote} />
+                        <HealthExplainer meanHealth={meanHealth} clusterCount={analysis.clusters.length} unassigned={analysis.unassignedPages.length} archivedNote={archivedNote} currentMethod={currentMethod} />
                       </InfoTip>
                     </span>
                     <span
@@ -562,7 +580,9 @@ export default function ContentArchitectProjectPage() {
                       {analysis.unassignedPages.length > 0 && ` · ${analysis.unassignedPages.length} pages not in any topic, not counted`}
                     </span>
                     {archivedNote && (
-                      <span style={{ fontSize: 12, color: 'var(--text-3)' }}>{archivedNote}</span>
+                      <span style={{ fontSize: 12, color: 'var(--viz-warn)' }}>
+                        {archivedFigure ? `${archivedFigure} · ${archivedNote}` : archivedNote}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -680,8 +700,9 @@ const HEALTH_LABEL = { success: 'Healthy', warning: 'Needs work', danger: 'Weak'
 
 // The "i" for hub & spoke health: what one cluster is scored on, and how the
 // site figure is made from them. Weights are contentArchitect/config.js's
-// CLUSTER_HEALTH_WEIGHTS (v2); bands are healthVariant's.
-function HealthExplainer({ meanHealth, clusterCount, unassigned = 0, archivedNote = null }) {
+// CLUSTER_HEALTH_WEIGHTS (v2); bands are healthVariant's. An analysis scored
+// with the earlier method is not explained with these weights (HS-02).
+function HealthExplainer({ meanHealth, clusterCount, unassigned = 0, archivedNote = null, currentMethod = false }) {
   const rows = [
     ['Has a hub page', 30],
     ['Hub covers the cluster’s topic', 20],
@@ -692,26 +713,34 @@ function HealthExplainer({ meanHealth, clusterCount, unassigned = 0, archivedNot
     <>
       <strong style={{ color: 'var(--text)', fontSize: 13.5 }}>How hub &amp; spoke health is scored</strong>
       <span>How well the site’s content is organised into topic clusters, each led by a hub page.</span>
-      <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--text-3)' }}>
-        Each cluster, out of 100
-      </span>
-      <span style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-        {rows.map(([label, pts]) => (
-          <span key={label} style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 60px 30px', alignItems: 'center', gap: 8 }}>
-            <span>{label}</span>
-            <span style={{ height: 5, borderRadius: 999, background: 'var(--border)', overflow: 'hidden' }}>
-              <span style={{ display: 'block', height: '100%', width: `${(pts / 30) * 100}%`, background: 'var(--primary)', borderRadius: 999 }} />
-            </span>
-            <span style={{ textAlign: 'right', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>{pts}</span>
+      {currentMethod ? (
+        <>
+          <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--text-3)' }}>
+            Each cluster, out of 100
           </span>
-        ))}
-      </span>
-      <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-        Linking counts the pages that link up to the hub and the pages the hub links down to; links between
-        the other pages don’t matter. A hub the analysis only suggests, or a glossary index, earns half the hub
-        points until confirmed. Closeness is full marks at the homepage and falls to zero at 8 clicks deep,
-        measured along links rather than the sitemap.
-      </span>
+          <span style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            {rows.map(([label, pts]) => (
+              <span key={label} style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 60px 30px', alignItems: 'center', gap: 8 }}>
+                <span>{label}</span>
+                <span style={{ height: 5, borderRadius: 999, background: 'var(--border)', overflow: 'hidden' }}>
+                  <span style={{ display: 'block', height: '100%', width: `${(pts / 30) * 100}%`, background: 'var(--primary)', borderRadius: 999 }} />
+                </span>
+                <span style={{ textAlign: 'right', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>{pts}</span>
+              </span>
+            ))}
+          </span>
+          <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+            Linking counts the pages that link up to the hub and the pages the hub links down to; links between
+            the other pages don’t matter. A hub the analysis only suggests, or a glossary index, earns half the hub
+            points until confirmed. Closeness is full marks at the homepage and falls to zero at 8 clicks deep,
+            measured along links rather than the sitemap.
+          </span>
+        </>
+      ) : (
+        <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
+          {EARLIER_HUB_METHOD_TEXT}
+        </span>
+      )}
       <span style={{
         padding: '8px 10px', borderRadius: 8, background: 'var(--surface-2, var(--surface))',
         border: '1px solid var(--border)', fontSize: 12.5, color: 'var(--text)', fontWeight: 600,

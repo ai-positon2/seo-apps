@@ -45,16 +45,27 @@ export const BAND_TONE = {
 
 /**
  * The tone for a module's band, or null when there is nothing to go on.
+ * Pass the page's score too, and a band the map knows is read on today's
+ * 80 / 60 lines rather than the word stored with it.
  *
  * Null is the important return: On-Page has no rubric and therefore no band, and
  * a band this map does not recognise means a module changed its vocabulary. Both
  * render untinted. A guess would read as a verdict.
  */
-export function bandTone(band) {
+export function bandTone(band, score = null) {
   if (!band) return null;
   const text = String(band).toLowerCase();
   const key = Object.keys(BAND_TONE).find((k) => text.includes(k));
-  return key ? BAND_TONE[key] : null;
+  if (!key) return null;
+  // A recognised band with its score beside it takes today's bands (80 / 60)
+  // from the score: a page stored at 75 before the bands moved still carries
+  // "Good", and kept its green in the picker (SG-15).
+  const n = score === null || score === undefined || score === '' ? NaN : Number(score);
+  if (Number.isFinite(n)) {
+    const s = Math.round(n);
+    return s >= 80 ? 'pos' : s >= 60 ? 'warn' : 'neg';
+  }
+  return BAND_TONE[key];
 }
 
 /** True when a page has a score to show — 0 is a score, null is not. */

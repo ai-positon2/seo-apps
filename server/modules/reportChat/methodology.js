@@ -11,6 +11,12 @@
 // The figures themselves are never written here: they come from the report's
 // own working (working.js) and the project's data.
 
+// Stated once and put in front of every method (SG-9, AR-14): the rules below
+// are the code's rules today. A stored result keeps the outcomes of the rules
+// in force when it ran, so a rule added since says nothing about it.
+const STORED = `STORED RESULTS
+- The methods below are the rules in force today. A stored result (a page audit, a scan, a run, an analysis) keeps the outcomes of the rules in force when it ran; it is not re-checked when a rule changes. Where a rule below is newer than a stored result, say the result predates it rather than describing the result as if the new rule had applied.`;
+
 const TECH = `TECH AUDIT — SITE HEALTH (client/src/components/crawlScope/crawlHelpers.js healthMetrics, healthLoss; server/modules/projects/overview.js siteHealth uses the same arithmetic)
 - Pages scored: internal pages that returned 2xx HTML and were audited. Not scored: redirects, error pages (4xx/5xx), external sites, images/files, pages that refused the crawler (bot protection), status-only probes past the page budget, pages that could not be rendered.
 - The issue list shows rules on every URL crawled. A rule's occurrences on scored pages cost per page (below); a rule on more URLs than scored pages costs per page only for its scored pages.
@@ -29,8 +35,7 @@ const TECH = `TECH AUDIT — SITE HEALTH (client/src/components/crawlScope/crawl
 
 const SEOGEO = `SEO & GEO AUDIT — PAGE SCORE (server/checks/seoGeoChecks.js calculateScores, checkPoints, checkTier, SCORE_BUCKETS, BLOCKER_GROUPS, geoGates)
 - Check points by status: pass 100, notice 85, warning 50, fail 0 if its severity is error, fail 25 otherwise (a warning-severity fail is usually a knock-on of another failure). Skipped / not applicable / informational checks are left out entirely.
-- Duplicate checks are counted once: S1 (=M21), S4 (=F25), O1 (=M16), O5 (=G10), M22 (=C9), U4 (=S6), Q4 (=H5), O4 (=G6) are not applicable whenever the first id is in the report.
-- Title and meta description length limits are the same as Tech Audit's: title 30–60 characters, meta description 70–160.
+- Newer audit rules (duplicate checks counted once; title 30–60 and meta description 70–160 characters, as in Tech Audit) apply to audits run under them. Stored pages audited before them keep their own outcomes: do not state either as a fact about a stored page; read the page's own checks.
 - Check importance (tier): 3 for checks whose failure de-indexes or breaks the page, 1 for advisory checks, 2 otherwise. Page intent shifts a few: commercial pages T2, T10, T11, T12, R12, J23 → 3, T13 → 2, T4 → 1; informational pages T4 → 3, T2 → 2.
 - Area (bar) score = round(Σ tier × points ÷ Σ tier × 100 × 100) over the scored checks in that area. An area with no scored checks is dropped, never counted as 100.
 - The 9 areas and weights. SEO side: Title & Meta 0.14, Content & Structure 0.20, Indexability 0.14, Technical & Performance 0.09, Links & Media 0.07, Keyword Targeting 0.12 (only when keywords were given). GEO side: Schema 0.13, GEO Signals 0.13, E-E-A-T 0.10.
@@ -41,8 +46,8 @@ const SEOGEO = `SEO & GEO AUDIT — PAGE SCORE (server/checks/seoGeoChecks.js ca
 - Answerability (T3, out of 10) is also reported as its own figure: 7+ "AI can answer from this page", 4–6.9 "Partly answerable", below 4 "Hard for AI to answer from". When it holds the GEO score, that is said beside the headline; the overall score itself is not held.
 - A check's cost inside its area = tier × (100 − its points) ÷ (Σ tier × 100 of the area's scored checks) × 100 area points; × the area's effective weight = headline points (before rounding).
 - Bands: 90 Excellent, 80 Good, 60 Needs work, 40 Poor, below that Critical.
-- The project dashboard's SEO & GEO score is the mean of the scored pages' overall scores, rounded; pages that returned an error or a bot wall are left out, not counted as 0.
-- Which pages: taken in turn from each section of the site (first path segment after any locale), so a page budget covers different templates rather than the homepage and the pages one click away. Country homepages queue behind the root.`;
+- The project dashboard's SEO & GEO score is the mean of the scored pages' overall scores, rounded; pages that returned an error are left out, not counted as 0.
+- Which pages were audited, and whether a bot wall was scored, depend on the rules in force when the audit ran; the stored page list is the record. Do not claim pages were sampled from each section or that bot walls were left out unless the stored data shows it.`;
 
 const AGENT = `AGENT READINESS (server/checks/agentReadinessScore.js WEIGHTS, READINESS_TIERS and readinessScore; server/routes/agentReadinessAudit.js; server/checks/onpage.js)
 - It measures how future-ready the site is for AI agents. The checks sit in three tiers: CORE access (70 of the 100 points), the OTHER checks a site can do today (NOW, 20 points), and EMERGING standards (FUTURE, 10 points).
@@ -59,19 +64,21 @@ const AGENT = `AGENT READINESS (server/checks/agentReadinessScore.js WEIGHTS, RE
 - A failed check's effect on the total = its points ÷ its tier's points available × that tier's share (70, 20 or 10). E.g. with only the 13 site checks, CORE has 25 points available, NOW 6 (link headers) and FUTURE 69, so robots (7) is worth 7 ÷ 25 × 70 = 19.6 score points, link headers (6) 6 ÷ 6 × 20 = 20, and MCP (10) 10 ÷ 69 × 10 = 1.4.
 - Category scores = round(points earned ÷ points available in that category × 100); they are unchanged by the tiers. HTTP categories: Discoverability 20, Content 10, Bot Access 20, API/Auth/MCP 50.
 - Levels: 90+ Level 4 Agent native, 80+ Level 3 Future-ready, 60+ Level 2 Getting ready, 40+ Level 1 Early steps, below Level 0 Not started. The quick-win projection re-scores the report with every failed quick-effort check passed, using the same formula, capped at 100.
-- Reports stored under an older formula (score basis before "agent readiness audit v5", e.g. the v4 90/10 split) are re-scored from their stored checks when read; a page whose stored report lacks its checks keeps its old score.
+- Reports stored under an older formula (score basis before "agent readiness audit v5", e.g. the v4 90/10 split) are re-weighted to the 70/20/10 tiers from their stored checks when read. They are NOT re-checked: each check keeps the pass/fail it got under the rules of its own run (e.g. the AI bot rules check before allow-all and no robots.txt counted as a pass). A page whose stored report lacks its checks keeps its old score.
+- What-ifs on a stored check: do not price a fix (e.g. "AI bot rules would add 31 points") from a check outcome recorded under older rules; say the site may already pass under today's rules and that a re-scan would tell. Price only checks whose stored outcome would fail today's rule too.
 - The project dashboard's Agent Readiness score is the mean of the scored pages' totals.`;
 
 const AIVIS_LITE = `AI VISIBILITY (server/modules/aiVisibilityLite/report.js; aiVisibility/scoring.js; aiVisibility/metrics/core.js)
 - Answers counted: captured answers that are not off-region, for questions that still exist, where it could be decided whether the brand was named. Failed captures are left out, not counted as misses.
-- Headline = the mention rate: answers naming the brand ÷ answers measured. Shown with its 95% range (Wilson interval); with 30 answers that is about ±15 points. No headline below 10 measured answers. A change smaller than the range is not shown as a rise or fall, and changes compare only the questions both periods asked.
+- Headline = the named rate: answers naming the brand ÷ answers measured, shown with the count ("5 of 178 answers"). Its 95% range (Wilson interval) is in the ring's info; with 30 answers that is about ±15 points. Below 10 measured answers the rate is still shown but rests on very few answers: say so. A change smaller than the range is not shown as a rise or fall, and every change compares only the questions both periods asked.
+- There is no 0–100 visibility score. Never compute, estimate or quote one; the dashboard card shows the same named rate.
+- Against tracked brands: a verdict (leading, holding, behind, tied) needs at least one tracked competitor named in 3 or more answers and at least 10 measured answers; otherwise "No tracked competitor appears in these answers".
 - Stages on the rate: under 10% Rarely named, under 25% Sometimes, under 50% Often, under 75% Usually, else Almost always named.
-- Usual position, how warmly described (perception) and cited rate are shown beside the rate as qualifiers, not blended into it. The rate is also given separately for recommendation questions and informational ones; new question sets are half of each.
+- Usual position, how warmly described (perception) and cited rate are shown beside the rate as qualifiers, not blended into it. The rate is also given separately for recommendation questions and informational ones; the mix of the two differs by project (from 2 to 9 recommendation questions of 10), so read the counts per type from the report.
 - Answers judged not to be about the brand ("not about you") count as not named. Engines that did not answer are flagged and left out, not counted as misses.
-- The older blended score (named 40, rank 25, perception 20, cited 15, reweighted over the readings present) is still computed for history but is not the headline.
-- Rank = 100 × (N − average mention position) ÷ (N − 1), N = 1 + tracked competitors. Average mention position = the brand's average place in the order tracked brands first appear in each answer that names it. Needs at least 3 answers naming the brand and at least 2 brands, otherwise dropped.
+- Usual position = the brand's average place in the order tracked brands first appear in each answer that names it. Needs at least 3 answers naming the brand and a tracked competitor that is named; otherwise not shown.
 - Perception = average over answers naming the brand of a tone × position score: positive 100 / 85 / 75 / 70, neutral 58 / 55 / 50 / 50, negative 10 / 20 / 25 / 25, for named first in the answer's list / in its top 3 / lower in the list / only in running text. Needs at least 3 toned answers; otherwise the latest run's single overall sentiment reading is used.
-- Cited = answers linking to the brand's own domain ÷ answers where citations could be read × 100.
+- Cited = answers linking to the brand's own domain ÷ all measured answers where citations could be read × 100 (not only the answers naming the brand).
 - Share of voice = answers naming the brand ÷ the sum of answers naming each tracked brand (counted in answers, not repeat mentions). Grounded rate = answers where the model ran a web search ÷ all captured answers.
 - Per model and per question: named ÷ measured for that slice. Strongest/weakest model needs at least 20 measured answers per model and two models that qualify.
 - Source gap score = round(max(0, answers using the source that named a competitor − answers using it that named the brand) × (answers using the source ÷ all measured answers) × 100 × source-type weight). Weights: competitor 1.0, reference 1.0, institutional 0.9, editorial 0.8, user-generated 0.7, corporate 0.6, other 0.5, your own site 0.
@@ -89,7 +96,7 @@ const AIVIS = `AI VISIBILITY, SCRAPED (server/modules/aiVisibility/metrics/repor
 const COMP = `COMPETITOR RESEARCH (server/modules/projects/moduleRunners.js competitorTrafficScore; overview.js competitorMetric)
 - Uses Semrush's estimated monthly organic traffic per domain. Domains without a traffic figure are left out.
 - Strongest competitor = the tracked competitor with the most traffic.
-- Market position is context, not a grade: your traffic as a share of the strongest competitor's, uncapped (over 100% means you lead, and by how much), with the same share against the median tracked rival, and the date of the Semrush figures. It mostly reflects company size, so it has no pass mark and is not part of the overall score.
+- Market position is context, not a grade: your traffic as a share of the strongest competitor's, uncapped (over 100% means you lead, and by how much), with the same share against the median tracked rival (the client left out; the one median on the screen), and the date of the Semrush figures. It mostly reflects company size, so it has no pass mark, no 0–100 score, and is not part of the overall score.
 - A domain with no traffic figure (or 0) is "no data", never 0; if the client or every rival has none, it is "Not measured".
 - Rank = your place when all tracked domains, you included, are sorted by traffic, highest first.
 - Traffic, keywords, authority score and backlinks are Semrush estimates, good for comparison rather than exact counts. Branded keywords are those containing the brand name.`;
@@ -98,14 +105,15 @@ const HUB = `HUB AND SPOKE (server/modules/contentArchitect/hubSelection.js, dia
 - Pages are grouped into topic clusters by shared words and phrases, then named by AI.
 - Hub score per candidate page (0–1): breadth of the cluster's vocabulary it covers 0.30, links into it from the cluster 0.25, word count 0.15, shallow URL 0.10, broad slug 0.10, AI agreement 0.10; penalties: spoke-style title −0.20, location page −0.40, legal page −0.40. If no page has links from inside the cluster, that 0.25 is shared across the other factors.
 - Outcome: top hub score under 0.5 → try an existing broad page (≥3 members, slug made only of the cluster's core words, ≥500 words, no penalty); if none, "Hub missing". Top two within 15% of each other → "Hub unclear". Otherwise "Hub found".
+- Analyses made before the method stamp (healthVersion 2) were scored with the earlier method (it had a size part and full-mesh linking); their stored health is not recomputed and cannot be split into the v2 parts below.
 - Cluster health (0–100, v2) = 30 if it has a hub (15 if the hub is only suggested or is a glossary index) + 20 × the hub's vocabulary breadth + 30 × hub ↔ spoke linking ((spokes linking to the hub + spokes the hub links to) ÷ (2 × spokes)) + 20 × max(0, 1 − average click depth ÷ 8), rounded. Click depth is the shortest link path from the homepage where known. Pages in no cluster are listed as unassigned and do not enter the site average (the report says how many). Bands: 80+ healthy, 60–79 needs work, below 60 weak.
 - Page flags: Orphaned = no internal links point to it; Buried = 4+ clicks from the homepage; Thin = under 500 words, or not updated in 18 months.
 - The dashboard's Hub and Spoke score = the rounded average of the clusters' health.
 - Archived topics: a cluster the client archived (a topic they do not target) is excluded as if it did not exist — from the average, the cluster and gap counts, the findings about its pages, the lists and the downloads — in this analysis and every later one, until restored. It is matched to each new analysis by its pages (half or more shared), else its hub page, else its name. The working lists them under archivedClusters.`;
 
 const OVERVIEW = `PROJECT OVERVIEW (server/modules/projects/overview.js buildComposite; insights/executive.js; insights/backlog.js)
-- Overall score = round(average of the site-quality module scores that exist): Tech Audit, SEO & GEO, Agent Readiness, Hub and Spoke. A module that has not run is left out, not counted as 0. Competitor Research and AI Visibility are shown as context (a share, a mention rate) and are not part of it.
-- Module figures on the cards: Tech Audit = the latest crawl's site health; Hub and Spoke = average cluster health; Competitor = market position (share of the leader's traffic); SEO & GEO and Agent Readiness = average of the audited pages' scores; AI Visibility = the mention rate. While a module is running, its card shows the average of the pages scored so far.
+- The Overview screen shows no overall score. Internally, round(average of the site-quality module scores that exist: Tech Audit, SEO & GEO, Agent Readiness, Hub and Spoke) drives the verdict below; do not present it as a figure on screen. A module that has not run is left out, not counted as 0. Competitor Research and AI Visibility are shown as context (a share, a mention rate) and are not part of it.
+- Module figures on the cards: Tech Audit = the latest crawl's site health; Hub and Spoke = average cluster health; Competitor = market position (share of the leader's traffic, no 0–100 score); SEO & GEO and Agent Readiness = average of the audited pages' scores; AI Visibility = the named rate (no 0–100 score). The audit count on the screen counts the cards shown. While a module is running, its card shows the average of the pages scored so far.
 - Verdict, in this order: nothing run → not measured; any error-level finding that lowers a score (for Tech Audit, one counted in site health, including site-level charges) → action needed, whatever the score; overall 80+ → in good shape; below 60 → below where it should be; otherwise worth attention. Errors that are only listed are said to be listed, not critical.
 - Bands: 80+ good, 60–79 needs attention, below 60 at risk.
 - Fix list order: severity (error, warning, notice), then template-wide fixes first, then pages affected (most first), then the module's own priority, then title.`;
@@ -124,7 +132,7 @@ const BY_SCREEN = {
 
 /** The scoring method text for a screen; the overview's for any other page. */
 function methodologyFor(screen) {
-  return (BY_SCREEN[screen] || [OVERVIEW]).join('\n\n');
+  return [STORED, ...(BY_SCREEN[screen] || [OVERVIEW])].join('\n\n');
 }
 
 module.exports = { methodologyFor, BY_SCREEN };

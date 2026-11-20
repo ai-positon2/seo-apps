@@ -116,7 +116,11 @@ async function fetchDomainData(domain, ctx, { database = 'us', brandName } = {})
     domainRank: {
       organicKeywords,
       // null when Semrush returned nothing for this domain — unknown, not 0.
-      organicTraffic: Number.isFinite(domainRank?.organicTraffic) ? domainRank.organicTraffic : null,
+      // A 0 is Semrush having no estimate for the domain, not a site with no
+      // visitors (CR-5: Cabinet read "#1 of 2 · 2.0× vs. median" over a rival
+      // stored at 0), so it is stored as unknown too.
+      organicTraffic: Number.isFinite(domainRank?.organicTraffic) && domainRank.organicTraffic > 0
+        ? domainRank.organicTraffic : null,
     },
     authorityScore: bl('authorityScore'),
     backlinks: {

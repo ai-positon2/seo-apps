@@ -1,4 +1,5 @@
 import { Tag } from '../studio/primitives';
+import { cardEvidenceLine } from './cardEvidence';
 
 // The modules that report a percentage rather than a 0-100 score, with what the
 // percentage is of. They sit under the audit profile's radar, not on it.
@@ -28,7 +29,10 @@ export default function PercentRow({ module }) {
         {metric ? metric.display : '—'}
       </span>
       <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
-        {PERCENT_MODULES[module.key]}{module.updatedAt ? ` · ${shortDate(module.updatedAt)}` : ''}
+        {/* The card's own "when, and over what" line when the server sends
+            one ("to 22 Sep · 60 answers · 3 engines"), else the run date. */}
+        {PERCENT_MODULES[module.key]}
+        {module.evidenceLine ? ` · ${cardEvidenceLine(module)}` : module.updatedAt ? ` · ${shortDate(module.updatedAt)}` : ''}
       </span>
       <span style={{ justifySelf: 'end' }}>
         <Tag tone="muted">{metric ? metric.tag : (MODULE_STATUS_LABEL_SHORT[module.status] || 'No data yet')}</Tag>

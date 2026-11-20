@@ -57,12 +57,18 @@ test('Tech Audit: a rule listed only on unscored URLs is in the working at 0 poi
 test('AI Visibility: rates go as the report prints them, counts as numbers', () => {
   // Shapes as aiVisibilityLite/report.js builds them (brandRows, questionTable).
   const w = aivisLiteWorking({
-    headline: { score: m(41, '41'), scoreBreakdown: [{ key: 'named', weight: 40, included: true, value: 32 }] },
+    headline: { score: m(41, '41'), namedRate: { ...m(0.32, '32%'), interval: { low: 24.4, high: 40.6, margin: 8 } }, scoreBreakdown: [{ key: 'named', weight: 40, included: true, value: 32 }] },
     meta: { answersMeasured: 120 },
     brands: [{ name: 'Acme', isClient: true, answers: 120, named: 38, namedRate: m(0.3167, '32%'), shareOfMentions: m(0.21, '21%'), mentionRank: m(2.1, '#2.1') }],
     byQuestion: [{ promptId: 'q1', text: 'best GRC software', intent: 'commercial', state: 'named', answers: 3, measured: 3, named: 1, namedRate: m(0.33, '33%') }],
   });
-  assert.equal(w.score, 41);
+  // AV-3: the named rate the screen leads with, never the retired 0–100 blend.
+  assert.equal(w.score, undefined);
+  assert.equal(w.scoreBreakdown, undefined);
+  assert.equal(w.namedRate, '32%');
+  assert.equal(w.named, 38);
+  assert.deepEqual(w.range95, { low: 24, high: 41, margin: 8 });
+  assert.equal(w.standing.verdict, null, 'no rival tracked, no verdict');
   assert.equal(w.brands[0].namedRate, '32%');
   assert.equal(w.brands[0].answersNamingIt, 38);
   assert.equal(w.brands[0].averageMentionPosition, 2.1);
@@ -109,4 +115,21 @@ test('Competitor: Semrush figures are read off each domain', () => {
     { domain: 'you.com', isClient: true, domainRank: { organicTraffic: '5000', organicKeywords: 120 }, authorityScore: 30, backlinks: { totalBacklinks: 900 } },
   ] } });
   assert.deepEqual(w.domains[0], { domain: 'you.com', isClient: true, traffic: 5000, keywords: 120, authority: 30, backlinks: 900 });
+});
+
+// CR-4: no capped 0–100 score in the chat, and 0 traffic is not measured.
+test('Competitor: no capped score, and 0 or missing traffic is no figure', () => {
+  const w = compWorking({ snapshot: { trafficScore: { score: 100, ratio: 9.06, strongestDomain: 'footlocker.com' }, domains: [
+    { domain: 'centered.com', isClient: true, domainRank: { organicTraffic: 0 } },
+    { domain: 'rival.com', domainRank: {} },
+  ] } });
+  assert.equal(w.trafficScore, undefined);
+  assert.equal(w.marketPosition.ratio, 9.06);
+  assert.ok(!('score' in w.marketPosition));
+  assert.deepEqual(w.domains.map((d) => d.traffic), [null, null]);
+});
+
+test('Hub and Spoke: the analysis method stamp travels; none means the earlier method', () => {
+  assert.equal(hubWorking({ clusters: [], analysis: { methodVersion: 2 } }).methodVersion, 2);
+  assert.equal(hubWorking({ clusters: [] }).methodVersion, null);
 });

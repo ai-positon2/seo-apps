@@ -61,7 +61,7 @@ export default function IssueList({
           trend={ruleTrend(comparison, g.id)}
           onOpen={() => onOpen(g.id)}
           href={hrefFor ? hrefFor(g.id) : null}
-          onHide={onHide ? () => onHide(g.id) : null}
+          onHide={onHide ? (why) => onHide(g.id, why) : null}
           canHide={canHide}
           hiding={Boolean(hiding?.has?.(g.id))}
         />

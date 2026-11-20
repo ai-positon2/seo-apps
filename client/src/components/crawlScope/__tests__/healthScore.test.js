@@ -272,3 +272,30 @@ test('3.6: what fixing a rule wins back is exact on pages at the 100-point cap',
   assert.match(plan[60], /^1 fix .* the score becomes 60/);
   assert.match(plan[70], /^2 fixes .* the score becomes 80/);
 });
+
+test('TA-1: stored Cloudflare email-protection findings cost nothing and list nowhere', async () => {
+  const { issueGroups, siteScopedGroups, withEffectiveIssues, isCdnManagedFinding } = await import('../crawlHelpers.js');
+  // A crawl stored before the crawler skipped /cdn-cgi/l/email-protection:
+  // a "broken link" to it on every page with an email link, and the address
+  // itself a 404 page with page-4xx.
+  const email = 'https://example.com/cdn-cgi/l/email-protection#a1b2';
+  const results = [
+    ...pages(2),
+    { url: 'https://example.com/cdn-cgi/l/email-protection', scope: 'Internal', contentType: 'text/html', status: 404, issues: [] },
+  ];
+  const findings = [
+    { ruleId: 'broken-internal-links', severity: 'error', scope: 'page', url: 'https://example.com/0', targetUrl: email },
+    { ruleId: 'broken-internal-links', severity: 'error', scope: 'page', url: 'https://example.com/1', targetUrl: email },
+    { ruleId: 'page-4xx', severity: 'error', scope: 'page', url: 'https://example.com/cdn-cgi/l/email-protection' },
+    { ruleId: 'title-short', severity: 'warning', scope: 'page', url: 'https://example.com/1' },
+  ];
+  const effective = withEffectiveIssues(results, findings);
+  const metrics = healthMetrics(effective, findings);
+  // Only the warning on /1 costs points: 10 over 2 pages, and nothing at site level.
+  assert.strictEqual(metrics.health, 95);
+  assert.strictEqual(metrics.affectedErrorPages, 0);
+  assert.deepStrictEqual(issueGroups(effective, findings).map((g) => g.id), ['title-short']);
+  assert.deepStrictEqual(siteScopedGroups(findings), []);
+  assert.strictEqual(isCdnManagedFinding(findings[0]), true);
+  assert.strictEqual(isCdnManagedFinding(findings[3]), false);
+});

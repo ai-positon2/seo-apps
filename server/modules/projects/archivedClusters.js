@@ -57,7 +57,7 @@ async function archiveState(projectId) {
  * from the filtered analysis alone. `matched` is how many archives named a
  * cluster of this analysis; with 0 nothing changes anywhere.
  */
-function summarize(filtered, archived) {
+function summarize(filtered, archived, all = null) {
   const { hubSpokeFacts, hubSpokeFindings } = require('./moduleRunners');
   const { normalizeFinding } = require('./moduleEvidence');
   const facts = hubSpokeFacts(filtered);
@@ -67,6 +67,9 @@ function summarize(filtered, archived) {
     matched: archived.filter((a) => a.inAnalysis).length,
     archived,
     meanHealth: facts.meanHealth,
+    // The score with the archived topics counted: the counter-figure every
+    // surface states beside the one without them (HS-11).
+    meanHealthWithArchived: all ? meanHealth(all.clusters) : null,
     clusterCount: facts.clusters.length,
     gapCount: facts.gapClusters.length,
     pagesAnalyzed: facts.pages.length,
@@ -113,7 +116,7 @@ async function archivedSummary(projectId) {
   let value = null;
   if (analysis) {
     const { analysis: filtered, archived } = excludeArchived(analysis, state.entries);
-    const summary = summarize(filtered, archived);
+    const summary = summarize(filtered, archived, analysis);
     value = summary.matched ? summary : null;
   }
   if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -132,13 +135,30 @@ function bandFor(s) {
     + ` · ${archivedPhrase(s.matched)}`;
 }
 
+/**
+ * A stored card note with the archived topics' pages and clusters taken out:
+ * "121 informational page(s) of 840 found · 25 cluster(s), 3 without a hub"
+ * becomes "106 … · 22 cluster(s), 0 without a hub · 3 topics archived". The
+ * page count was left at 121 (HS-12).
+ */
+function cardNoteFor(note, s) {
+  if (typeof note !== 'string' || !note) return note;
+  return note
+    .replace(/^\d+ informational page\(s\)/, `${s.pagesAnalyzed} informational page(s)`)
+    .replace(/\d+ cluster\(s\), \d+ without a hub$/,
+      `${s.clusterCount} cluster(s), ${s.gapCount} without a hub · ${archivedPhrase(s.matched)}`);
+}
+
+/** The fresh-analysis note (overview.freshHubSpokeTerminal) with the same figures. */
+function analysisNoteFor(note, s) {
+  return note.replace(/: \d+ page\(s\), \d+ cluster\(s\), \d+ with no hub, \d+ unassigned\./,
+    `: ${s.pagesAnalyzed} page(s), ${s.clusterCount} cluster(s), ${s.gapCount} with no hub, ${s.unassignedCount} unassigned.`);
+}
+
 /** The stored payload with the archived topics left out of its figures. */
 function applyToPayload(payload, s) {
   if (!payload || typeof payload !== 'object' || !s) return payload;
-  const cardNote = typeof payload.cardNote === 'string'
-    ? payload.cardNote.replace(/\d+ cluster\(s\), \d+ without a hub$/,
-      `${s.clusterCount} cluster(s), ${s.gapCount} without a hub · ${archivedPhrase(s.matched)}`)
-    : payload.cardNote;
+  const cardNote = cardNoteFor(payload.cardNote, s);
   return {
     ...payload,
     pagesAnalyzed: s.pagesAnalyzed,
@@ -148,6 +168,7 @@ function applyToPayload(payload, s) {
     pagesWithNoInboundLink: s.pagesWithNoInboundLink,
     unassignedCount: s.unassignedCount,
     meanHealth: s.meanHealth,
+    meanHealthWithArchived: s.meanHealthWithArchived ?? null,
     clusters: s.payloadClusters,
     cardNote,
     archivedClusters: s.archived,
@@ -182,13 +203,16 @@ async function applyToRun(projectId, row, { summary } = {}) {
     counts: countsFor(s.findings),
     archivedClusters: s.archived,
     archivedClusterCount: s.matched,
+    // What the card's evidence line and counter-figure read (overview.js
+    // withHubSpokeEvidence): the filtered analysis's pages and topics, and
+    // the score with the archived topics counted.
+    pagesAnalyzed: s.pagesAnalyzed,
+    clusterCount: s.clusterCount,
+    scoreWithArchived: Number.isFinite(s.meanHealthWithArchived) ? s.meanHealthWithArchived : null,
   };
-  if (typeof row.cardNote === 'string' && row.cardNote) {
-    out.cardNote = row.cardNote.replace(/\d+ cluster\(s\), \d+ without a hub$/,
-      `${s.clusterCount} cluster(s), ${s.gapCount} without a hub · ${phrase}`);
-  }
+  if (typeof row.cardNote === 'string' && row.cardNote) out.cardNote = cardNoteFor(row.cardNote, s);
   if (typeof row.note === 'string' && row.note) {
-    out.note = `${row.note} ${phrase[0].toUpperCase()}${phrase.slice(1)} for this client `
+    out.note = `${analysisNoteFor(row.note, s)} ${phrase[0].toUpperCase()}${phrase.slice(1)} for this client `
       + `${s.matched === 1 ? 'is' : 'are'} left out of the score, counts and findings.`;
   }
   if ('payload' in row) out.payload = applyToPayload(row.payload, s);
@@ -218,5 +242,5 @@ async function structureFor(projectId, structure, { cap = 50 } = {}) {
 }
 
 module.exports = {
-  archiveState, archivedSummary, summarize, applyToRun, applyToPayload, structureFor, forget, meanHealth,
+  archiveState, archivedSummary, summarize, applyToRun, applyToPayload, structureFor, forget, meanHealth, cardNoteFor,
 };

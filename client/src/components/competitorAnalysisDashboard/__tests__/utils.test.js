@@ -13,6 +13,7 @@ import {
   computeClientStat, rankedRows, unlessFailed, brandedCountText, hasBrandedShare,
   sitemapStatusText, sitemapFootnote, isSitemapPartial,
   bumpClientLoad, isClientLoading,
+  trafficOf, medianOf, sharePct, marketPositionSentence,
 } from '../utils.js';
 
 test('a reload for a client the reader left never leaves the selected one loading', () => {
@@ -79,4 +80,44 @@ test('a capped branded count reads "40+" and has no share to draw', () => {
   assert.strictEqual(brandedCountText(real), '12');
   assert.strictEqual(hasBrandedShare(real), true);
   assert.strictEqual(brandedCountText({ brandedKeywordCount: null }), '—');
+});
+
+// CR-5: Cabinet read "#1 of 2 · 2.0× vs. median" over a rival stored at 0
+// traffic. A 0 is Semrush having no figure, so it is "No Semrush data".
+test('zero or missing traffic is no Semrush data, not a figure', () => {
+  const t = (v, extra = {}) => ({ domainRank: { organicTraffic: v }, ...extra });
+  assert.strictEqual(trafficOf(t(0)), null);
+  assert.strictEqual(trafficOf(t(null)), null);
+  assert.strictEqual(trafficOf(t(undefined)), null);
+  assert.strictEqual(trafficOf(t(1200, { fetchErrors: ['domainRank'] })), null);
+  assert.strictEqual(trafficOf(t(1200)), 1200);
+  const stat = computeClientStat([
+    { domain: 'joincabinet.com', isClient: true, domainRank: { organicTraffic: 2000 } },
+    { domain: 'rival.com', domainRank: { organicTraffic: 0 } },
+  ], trafficOf);
+  assert.strictEqual(stat.total, 1);
+  assert.strictEqual(stat.unmeasured, 1);
+  const { rows } = rankedRows([{ domain: 'z', domainRank: { organicTraffic: 0 } }, { domain: 'y', domainRank: { organicTraffic: 5 } }], trafficOf);
+  assert.deepStrictEqual(rows.map((r) => [r.id, r.unknown]), [['y', false], ['z', true]]);
+});
+
+// CR-13: one median on the tab — the median rival, the client left out.
+test('the KPI median is the median rival, as on the market-position line', () => {
+  const domains = [
+    { domain: 'nike.com', isClient: true, v: 1000 },
+    { domain: 'a.com', v: 50 }, { domain: 'b.com', v: 100 }, { domain: 'c.com', v: 300 },
+  ];
+  const stat = computeClientStat(domains, (d) => d.v);
+  assert.strictEqual(stat.medianValue, 100);
+  assert.strictEqual(medianOf([50, 300, 100, 200]), 150);
+  assert.strictEqual(medianOf([]), null);
+});
+
+// CR-12: the big number said 0.1% and the sentence beneath it 0%.
+test('the sentence under the big number rounds like the big number', () => {
+  const ts = { ratio: 0.0012, strongestDomain: 'fortinet.com' };
+  assert.strictEqual(sharePct(ts.ratio), '0.1%');
+  assert.match(marketPositionSentence(ts), /is 0\.1% of fortinet\.com’s/);
+  assert.match(marketPositionSentence({ ratio: 9.06, strongestDomain: 'footlocker.com' }), /906% of its search traffic/);
+  assert.doesNotMatch(marketPositionSentence({ ratio: null, aheadOfAll: true }), /you lead/);
 });

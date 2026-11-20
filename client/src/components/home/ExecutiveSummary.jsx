@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Card, Kicker, Muted, Btn, FadingRule } from '../studio/primitives';
-import { projectsApi, relativeTime } from '../../lib/projectsApi';
+import { projectsApi } from '../../lib/projectsApi';
 import { overviewCache } from './overviewCache';
 import { InfoDot } from '../explain';
 import { moduleReportRoute } from '../../lib/moduleReportRoute';
 import { HIDE } from '../minimal/hide';
+import { scoresFromLabel } from './cardEvidence';
+import { verdictHeadline } from '../../lib/scoreVerdict';
 
 // "Add to plan" (PriorityCard, below) turned out to lead nowhere from the
 // reader's seat — its only destination is the Recommendations sheet of the
@@ -52,7 +54,13 @@ const STATE_TONE = {
   blocked: { color: 'var(--viz-neg)', tint: 'var(--viz-neg)' },
   // The crawl's costing is still being added up.
   pending: { color: 'var(--text-3)', tint: 'var(--border-strong)' },
+  // The verdict's newer state names (fewer than two areas scored, or every
+  // score too old to stand on; and the plain "Action needed").
+  not_enough_evidence: { color: 'var(--text-3)', tint: 'var(--border-strong)' },
+  action_needed: { color: 'var(--viz-neg)', tint: 'var(--viz-neg)' },
 };
+
+const UNMEASURED_STATES = new Set(['not_measured', 'pending', 'not_enough_evidence']);
 
 const TREND_TONE = {
   better: { color: 'var(--primary)', mark: '▲', word: 'Improving' },
@@ -146,6 +154,7 @@ export default function ExecutiveSummary({ projectId, onPromote, modules = [] })
   const areas = summary.data.areas || [];
   const market = summary.data.market || [];
   const tone = STATE_TONE[verdict.state] || STATE_TONE.not_measured;
+  const scoresLine = confidence.scoresFrom || scoresFromLabel(modules);
   // The areas worth naming: below par, weakest first. A summary that lists every
   // module repeats the cards above; this lists only the ones that need work.
   const weakAreas = areas.filter((a) => a.band !== 'good').slice(0, 3);
@@ -176,8 +185,9 @@ export default function ExecutiveSummary({ projectId, onPromote, modules = [] })
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <StateMark state={verdict.state} color={tone.color} />
+            {/* The verdict's own words, never a card's "At risk" (OV-15). */}
             <h2 style={{ margin: 0, fontSize: 28, fontWeight: 700, letterSpacing: '-0.015em', color: tone.color, lineHeight: 1.1 }}>
-              {verdict.headline}
+              {verdictHeadline(verdict)}
             </h2>
           </div>
 
@@ -220,7 +230,7 @@ export default function ExecutiveSummary({ projectId, onPromote, modules = [] })
           )}
         </div>
 
-        {issues && (issues.critical + issues.important + issues.minor) > 0 && (
+        {issues && ((issues.critical + issues.important + issues.minor) > 0 || issues.listedNoImpact > 0) && (
           <IssueMix issues={issues} leverage={leverage} />
         )}
       </div>
@@ -255,7 +265,10 @@ export default function ExecutiveSummary({ projectId, onPromote, modules = [] })
       >
         <Muted size={12} style={{ color: 'var(--text-2)' }}>
           {confidence.sentence}
-          {confidence.lastEvidenceAt ? ` Latest evidence ${relativeTime(confidence.lastEvidenceAt)}.` : ''}
+          {/* The oldest score the verdict stands on, not the newest run of any
+              kind (OV-10): a failed run yesterday made month-old scores read
+              as current. */}
+          {scoresLine ? ` ${scoresLine}.` : ''}
         </Muted>
 
         {/* Collapsed, not hidden. §30 asks for capability gaps to be surfaced,
@@ -304,7 +317,7 @@ const SEVERITY_LABEL = { error: 'Critical', warning: 'Important', notice: 'Minor
 
 /** A round mark beside the headline: ! for trouble, ✓ for fine, – for unmeasured. */
 function StateMark({ state, color }) {
-  const glyph = state === 'healthy' ? '✓' : (state === 'not_measured' || state === 'pending') ? '–' : '!';
+  const glyph = state === 'healthy' ? '✓' : UNMEASURED_STATES.has(state) ? '–' : '!';
   return (
     <span
       aria-hidden="true"
@@ -346,6 +359,14 @@ function AreaChip({ to, color, children }) {
  */
 function IssueMix({ issues, leverage }) {
   const total = issues.critical + issues.important + issues.minor;
+  // The same counts the verdict sentence uses (OV-6): the pages whose errors
+  // cost points, over the pages scored. The older fields stand in until the
+  // server sends these, and findings that are listed but cost nothing are
+  // counted on their own line, never as "critical".
+  const pages = Number.isFinite(issues.pagesCosting) ? issues.pagesCosting : (issues.pagesWithCritical || 0);
+  const scoredOf = Number.isFinite(issues.scoredPages) && issues.scoredPages > 0;
+  const pagesOf = scoredOf ? issues.scoredPages : issues.crawledPages;
+  const listed = Number.isFinite(issues.listedNoImpact) ? issues.listedNoImpact : 0;
   const parts = [
     { key: 'critical', label: 'Critical', n: issues.critical, color: 'var(--viz-neg)' },
     { key: 'important', label: 'Important', n: issues.important, color: 'var(--viz-warn)' },
@@ -373,11 +394,16 @@ function IssueMix({ issues, leverage }) {
         ))}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-2)' }}>
-        {issues.pagesWithCritical > 0 && (
+        {pages > 0 && (
           <span>
-            <strong style={{ color: 'var(--text)' }}>{issues.pagesWithCritical.toLocaleString('en-US')}</strong>
-            {' '}page{issues.pagesWithCritical === 1 ? '' : 's'} with a critical issue
-            {issues.crawledPages ? ` of ${issues.crawledPages.toLocaleString('en-US')} crawled` : ''}
+            <strong style={{ color: 'var(--text)' }}>{pages.toLocaleString('en-US')}</strong>
+            {' '}page{pages === 1 ? '' : 's'} with a critical issue
+            {pagesOf ? ` of ${pagesOf.toLocaleString('en-US')} ${scoredOf ? 'scored' : 'crawled'}` : ''}
+          </span>
+        )}
+        {listed > 0 && (
+          <span style={{ color: 'var(--text-3)' }}>
+            {listed.toLocaleString('en-US')} more listed, no score impact
           </span>
         )}
         {issues.templateWide > 0 && (

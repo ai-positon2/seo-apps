@@ -3,13 +3,15 @@
 // UX-103: no 'LEADING' / 'ranks #1' on a tie or when nobody was named.
 // UX-009/033: 'isn’t tracking any competitors' only when there are none.
 // UX-008: an empty period names the last measurement instead of 'never'.
+// AV-1: no verdict unless a rival is named 3+ times over 10+ answers.
+// AV-9: 5% is 'about 1 in 20', not '1 in 10'.
 //
 // Run: npm test --prefix client
 
 import { test } from 'node:test';
 import assert from 'node:assert';
 
-import { standingOf, emptyHeadline } from '../standing.js';
+import { standingOf, emptyHeadline, mentionPhrase } from '../standing.js';
 
 const brand = (name, named, answers, isClient = false) => ({
   name,
@@ -66,4 +68,35 @@ test('no competitors at all: the add-competitors hint stays', () => {
 test('an empty period names the last measurement; a project never measured says so', () => {
   assert.match(emptyHeadline({ meta: { lastMeasuredAt: '2026-10-01T10:00:00Z' } }), /last measured/);
   assert.strictEqual(emptyHeadline({ meta: {} }), 'No AI answers measured yet.');
+});
+
+test('rivals never named: no LEADING, and the sentence says no competitor appears', () => {
+  const s = standingOf(report([brand('Nike', 46, 60, true), brand('Foot Locker', 0, 60), brand('Hibbett', 0, 60)], 60));
+  assert.strictEqual(s.verdict, null);
+  assert.match(s.sentence, /No tracked competitor appears in these answers\./);
+  assert.doesNotMatch(s.sentence, /#1/);
+});
+
+test('a rival named only twice is not a race either', () => {
+  const s = standingOf(report([brand('Acme', 9, 30, true), brand('Rival', 2, 30)], 30));
+  assert.strictEqual(s.verdict, null);
+  assert.match(s.sentence, /No tracked competitor appears in these answers often enough/);
+});
+
+test('fewer than 10 measured answers: no verdict, whatever the rivals did', () => {
+  const s = standingOf(report([brand('Acme', 4, 9, true), brand('Rival', 3, 9)], 9));
+  assert.strictEqual(s.verdict, null);
+  assert.match(s.sentence, /Only 9 answers were measured/);
+});
+
+test('a rival named 3 times over 10 answers is enough for a verdict', () => {
+  const s = standingOf(report([brand('Acme', 5, 10, true), brand('Rival', 3, 10)], 10));
+  assert.strictEqual(s.verdict, 'LEADING');
+});
+
+test('the mention phrase matches the percentage below 10%', () => {
+  assert.strictEqual(mentionPhrase(0.05), 'about 1 in 20 AI answers mention you.');
+  assert.strictEqual(mentionPhrase(0.08), 'about 1 in 13 AI answers mention you.');
+  assert.strictEqual(mentionPhrase(0.3), '3 in 10 AI answers mention you.');
+  assert.strictEqual(mentionPhrase(0), 'no AI answer mentions you yet.');
 });

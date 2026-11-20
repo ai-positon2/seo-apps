@@ -67,11 +67,12 @@ test('a report from the old aibots rule is not shown as failing or blocking', ()
   const out = reconcileStoredReport(storedRun(OLD_AIBOTS_FAIL,
     [{ id: 'webmcp', cat: 'API / Auth / MCP', status: 'fail', tech: 'WebMCP not detectable via HTTP' }]));
   assert.deepStrictEqual(out.olderRules, ['aibots', 'webmcp']);
-  // By the current formula over these checks: core = robots 7 of (7 + 11),
-  // no now checks (its 20 points go to core and future: 87.5 and 12.5),
-  // future = content signals + WebMCP 0 of (9 + 6) → 34.03. Both re-read
-  // checks passing → 87.5 × 18 ÷ 18 + 12.5 × 6 ÷ 15 = 92.5. Up to 58.
-  assert.strictEqual(out.olderRulesPoints, 58);
+  // Both re-read checks are left out of the score, as on the server: core =
+  // robots 7 of 7, no now checks (its 20 points go to core and future: 87.5
+  // and 12.5), future = content signals 0 of 9 → 87.5, shown as 88. Both
+  // passing → 87.5 × 18 ÷ 18 + 12.5 × 6 ÷ 15 = 92.5. Up to 5 more.
+  assert.strictEqual(out.site.score, 88);
+  assert.strictEqual(out.olderRulesPoints, 5);
   const aibots = out.checks.find((c) => c.id === 'aibots');
   assert.strictEqual(aibots.status, 'info');
   assert.strictEqual(isBlockingCheck(aibots), false);

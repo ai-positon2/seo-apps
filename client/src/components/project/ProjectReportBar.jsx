@@ -1010,7 +1010,7 @@ function ScoreChip({ score, status, band }) {
   const has = isScored({ score });
   const tone = failed
     ? TONE_COLOR.neg
-    : (has && TONE_COLOR[bandTone(band)]) || 'var(--text-3)';
+    : (has && TONE_COLOR[bandTone(band, score)]) || 'var(--text-3)';
 
   return (
     <span

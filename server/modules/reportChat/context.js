@@ -70,13 +70,21 @@ function section(value, max = MAX_SECTION_CHARS) {
   return text.length > max ? `${text.slice(0, max)}… [cut for length]` : text;
 }
 
+// Modules whose card leads with a share, not a 0–100 score. Their cards still
+// carry a stored `score` — AI Visibility's retired blend, Competitor's capped
+// traffic score — that no screen shows; handed to the chat it was quoted as
+// "this report shows 100" beside a page reading 906% (CR-4, AV-3).
+const NO_SCORE_MODULES = new Set(['ai_visibility_lite', 'competitor']);
+
 function moduleSummary(m) {
+  const noScore = NO_SCORE_MODULES.has(m.key);
   return {
     key: m.key,
     label: m.label,
     status: m.status,
-    scored: Boolean(m.scored),
-    score: m.score ?? null,
+    scored: noScore ? false : Boolean(m.scored),
+    score: noScore ? null : m.score ?? null,
+    ...(noScore ? { figureShown: 'metric (a share, not a 0–100 score)' } : {}),
     headline: m.headline || null,
     detail: m.detail || null,
     metric: m.metric || null,
@@ -93,6 +101,28 @@ function moduleSummary(m) {
 // score" means the one the reader is looking at.
 function scoreOnScreen(screen, working, card) {
   if (!screen || !working) return null;
+  // AI Visibility leads with the named rate, the same figure as its card: no
+  // 0–100 score to quote and nothing to call "a stored figure that differs"
+  // (AV-3: 70.3125 against a card's 70 read as two figures).
+  if (screen === 'aivisLite') {
+    if (!working.namedRate) return null;
+    const count = typeof working.named === 'number' && typeof working.answersMeasured === 'number'
+      ? ` (named in ${working.named} of ${working.answersMeasured} measured answers)` : '';
+    return `This AI Visibility report leads with the named rate: ${working.namedRate}${count}. `
+      + `"Our score" / "the score" on this screen means that rate; there is no 0–100 visibility score. `
+      + 'The dashboard card shows the same rate.';
+  }
+  // Competitor is context, not a grade: the market position as printed, never
+  // a capped 0–100 score (CR-4).
+  if (screen === 'comp') {
+    if (typeof working.marketPosition !== 'string' || working.marketPosition === 'not measured') {
+      return 'This Competitor Research report has no market-position figure: the traffic needed is not measured. '
+        + 'There is no 0–100 competitive score.';
+    }
+    const rival = working.strongestCompetitor?.domain;
+    return `This Competitor Research report shows a market position of ${working.marketPosition}`
+      + `${rival ? ` of ${rival}'s search traffic` : ''}. It is context, not a grade: there is no 0–100 competitive score.`;
+  }
   const shown = typeof working.overall === 'number' ? working.overall
     : typeof working.score === 'number' ? working.score : null;
   if (shown === null) return null;
@@ -228,6 +258,16 @@ async function settle(name, promise, missing) {
   }
 }
 
+// Hub and Spoke: which cluster-health method the analysis on screen was made
+// with (fullAnalysis.js `healthVersion`). The page may not send it; the stored
+// run can. Missing on both means the earlier method (working.js hub).
+function withMethodStamp(screen, raw, detail) {
+  if (screen !== 'hub' || !raw || typeof raw !== 'object' || raw.methodVersion != null) return raw;
+  const run = detail?.run || null;
+  const stamp = run?.payload?.healthVersion ?? run?.healthVersion ?? detail?.healthVersion ?? null;
+  return stamp == null ? raw : { ...raw, methodVersion: stamp };
+}
+
 /**
  * @param {object} input
  * @param {object} input.access      projectAccess.requireProject(…, 'view') context
@@ -265,7 +305,9 @@ async function buildChatContext({ access, screen = null, screenCopy = null, deps
   sections.push(['PROJECT', section({
     name: access.project.name,
     url: access.project.url || null,
-    composite: overviewData?.composite || null,
+    // Not printed on the Overview screen (OV-14); it only drives the verdict.
+    // Named so the chat never presents it as a figure the reader can see.
+    overallScoreNotShownOnScreen: overviewData?.composite || null,
     crawlStatus: overviewData?.crawlStatus || null,
     notes: overviewData?.notes || null,
   })]);
@@ -280,7 +322,7 @@ async function buildChatContext({ access, screen = null, screenCopy = null, deps
       issues: summary.issues,
     })]);
   }
-  const working = known ? buildWorking(known, screenCopy?.working) : null;
+  const working = known ? buildWorking(known, withMethodStamp(known, screenCopy?.working, detail)) : null;
   if (built) {
     const points = techPointsByRule(known, working);
     sections.push(['FIXES_RANKED', section({
@@ -317,6 +359,8 @@ module.exports = {
   scoreOnScreen,
   techPointsByRule,
   withScorePoints,
+  withMethodStamp,
+  moduleSummary,
   allowedLinks,
   compact,
   MAX_ARRAY_ITEMS,

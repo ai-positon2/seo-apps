@@ -7,7 +7,7 @@
 //
 // The client sends the report's per-item inputs (components/chat/
 // screenWorking.js). Where the server owns the scoring constants — SEO & GEO
-// tiers and points, Agent Readiness weights, the AI Visibility blend — the
+// tiers and points, Agent Readiness weights, Hub and Spoke health parts — the
 // costs are computed HERE with those constants, so an answer can never quote a
 // weight the scorer does not use. Tech Audit's costs come computed from the
 // client, because that score is computed there (crawlHelpers.healthMetrics).
@@ -356,8 +356,14 @@ function agent(w) {
       calculation: lost ? `${lost} ÷ ${g.max} ${groupName(c.id)} points × ${r2(g.points)} =${r2(effect)} points of the total` : null,
     };
   };
+  // A check stored under a retired rule was re-weighted, not re-checked
+  // (AR-14): it is out of the score, and pricing its fix ("AI bot rules +31")
+  // promised points the site may already have under today's rule.
   const http = httpChecks.map((c) => {
     const weight = agentScore.WEIGHTS[c.id];
+    if (c.olderRule) {
+      return { ...costed(c, weight ?? null, null), notRechecked: 'stored under an older rule; not re-checked, left out of the score, no fix priced' };
+    }
     const lost = c.status === 'pass' ? 0 : (Number.isFinite(weight) ? weight : null);
     return costed(c, weight ?? null, lost);
   });
@@ -426,52 +432,83 @@ function brandComparison(brands) {
   return `${line}. Versus tracked brands: ${ahead} ahead of you, ${level} level with you, ${behind} behind you.`;
 }
 
+// The named rate is the figure on screen (D10a). The 0–100 blend is retired:
+// a working that still carried it (an older open page) is not passed on, so
+// the chat cannot quote 70.3125 under a headline of 77% (AV-3).
 function aivisLite(w) {
-  const parts = arr(w.scoreBreakdown);
-  const used = parts.filter((p) => p.included && num(p.value) !== null);
-  const W = used.reduce((s, p) => s + (num(p.weight) || 0), 0);
+  const named = num(w.named);
+  const of = num(w.answersMeasured);
+  const rate = typeof w.namedRate === 'string' ? w.namedRate : null;
+  const range = w.range95 && typeof w.range95 === 'object' ? w.range95 : null;
+  const text = (v) => (typeof v === 'string' ? v : null);
   return {
-    score: num(w.score),
-    answersMeasured: num(w.answersMeasured),
+    namedRate: rate,
+    named,
+    answersMeasured: of,
+    calculation: named !== null && of ? `${named} ÷ ${of} = ${r1((named / of) * 100)}%, shown as ${rate ?? `${Math.round((named / of) * 100)}%`}` : null,
+    range95: range ? { low: num(range.low), high: num(range.high), margin: num(range.margin) } : null,
     competitorsTracked: num(w.competitorsTracked),
-    readings: parts.map((p) => ({
-      reading: p.key,
-      value: r1(num(p.value)),
-      nominalWeight: num(p.weight),
-      included: Boolean(p.included && num(p.value) !== null),
-      effectiveWeight: p.included && W ? r2(num(p.weight) / W) : 0,
-      contribution: p.included && W && num(p.value) !== null ? r1((p.value * p.weight) / W) : 0,
-      calculation: p.included && W && num(p.value) !== null ? `${r1(p.value)} × ${p.weight} ÷ ${W} = ${r1((p.value * p.weight) / W)}` : 'not measured, left out and the rest reweighted',
-    })),
+    qualifiers: {
+      usualPositionWhenNamed: text(w.usualPositionWhenNamed),
+      howWarmlyDescribed: text(w.howWarmlyDescribed),
+      citedRate: text(w.citedRate),
+    },
+    standing: w.standing && typeof w.standing === 'object' ? w.standing : null,
     brands: arr(w.brands),
     brandComparison: brandComparison(arr(w.brands)),
     byEngine: arr(w.byEngine),
     byQuestion: arr(w.byQuestion).slice(0, 60),
     sentiment: w.sentiment || null,
     sourceGaps: arr(w.gaps).slice(0, 40).map((g) => ({ ...g, typeWeight: GAP_WEIGHT[g.sourceType] ?? 0.5 })),
-    note: 'Score = Σ reading × weight ÷ Σ weights of the readings present; each reading\'s contribution is listed.',
+    note: 'The figure on this screen is the named rate: answers naming the brand ÷ answers measured. '
+      + 'There is no 0–100 visibility score on this screen; never compute or quote one. Position, how warmly '
+      + 'described and cited rate are qualifiers beside the rate, not parts of it. Cited rate is out of all '
+      + 'measured answers, not only those naming the brand.',
   };
 }
 
 // ── The rest: inputs passed through, plus what can be derived ────────────────
 
+// Context, not a grade (CR-4): no capped 0–100 score. 0 or missing traffic is
+// "not measured" — Semrush had no figure — never a real 0 to divide by.
+const traffic = (v) => (num(v) !== null && v > 0 ? v : null);
+const pctText = (ratio) => {
+  const p = ratio * 100;
+  return `${p < 10 ? r1(p) : Math.round(p).toLocaleString('en-US')}%`;
+};
+function median(values) {
+  const s = values.filter((v) => num(v) !== null).sort((a, b) => a - b);
+  if (!s.length) return null;
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
 function comp(w) {
-  const domains = arr(w.domains).map((d) => ({ domain: d.domain, you: Boolean(d.isClient), traffic: num(d.traffic), keywords: num(d.keywords), authority: num(d.authority), backlinks: num(d.backlinks) }));
+  const domains = arr(w.domains).map((d) => ({ domain: d.domain, you: Boolean(d.isClient), traffic: traffic(d.traffic), keywords: num(d.keywords), authority: num(d.authority), backlinks: num(d.backlinks) }));
   const ranked = domains.filter((d) => d.traffic !== null).sort((a, b) => b.traffic - a.traffic);
   const you = domains.find((d) => d.you) || null;
   const rivals = ranked.filter((d) => !d.you);
   const strongest = rivals[0] || null;
   const ratio = you?.traffic !== null && you?.traffic !== undefined && strongest?.traffic ? you.traffic / strongest.traffic : null;
+  const medianRival = median(rivals.map((d) => d.traffic));
+  const vsMedian = ratio !== null && medianRival ? you.traffic / medianRival : null;
   return {
-    score: num(w.trafficScore?.score),
-    yourTraffic: you?.traffic ?? null,
+    yourTraffic: you ? (you.traffic ?? 'not measured (no Semrush figure)') : null,
     strongestCompetitor: strongest ? { domain: strongest.domain, traffic: strongest.traffic } : null,
+    // As the screen prints it: a share of the strongest rival's traffic, uncapped.
+    marketPosition: ratio === null ? 'not measured' : pctText(ratio),
     ratio: r2(ratio),
     // The unrounded percentage, so every answer quotes the same figure.
     exactPercentBeforeRounding: ratio === null ? null : r2(ratio * 100),
-    calculation: ratio === null ? null : `min(100, round(${you.traffic} ÷ ${strongest.traffic} × 100)) = min(100, round(${r2(ratio * 100)})) = ${Math.min(100, Math.round(ratio * 100))}`,
+    calculation: ratio === null ? null : `${you.traffic} ÷ ${strongest.traffic} × 100 = ${r2(ratio * 100)}%, shown as ${pctText(ratio)} (not capped)`,
+    medianRival: medianRival === null ? null : {
+      traffic: medianRival,
+      rivalsCounted: rivals.length,
+      yourShare: vsMedian === null ? null : pctText(vsMedian),
+    },
     rank: you && you.traffic !== null ? ranked.findIndex((d) => d.you) + 1 : null,
     of: ranked.length,
+    trafficNotMeasured: domains.filter((d) => d.traffic === null).map((d) => d.domain),
     // "How far behind are we" per rival, worked out here: a model that subtracts
     // in its head gets it wrong.
     domains: ranked.concat(domains.filter((d) => d.traffic === null)).map((d) => (
@@ -483,7 +520,21 @@ function comp(w) {
           : `${you.traffic} − ${d.traffic} = ${you.traffic - d.traffic} estimated monthly visits: you are ahead of them`,
         yourShareOfTheirTraffic: d.traffic ? `${r2((you.traffic / d.traffic) * 100)}%` : null,
       })),
+    note: 'Market position is context, not a grade: there is no 0–100 competitive score. A domain with traffic null '
+      + 'has no Semrush figure ("not measured"); never treat it as 0 visits. The median is the median tracked rival, '
+      + 'the client left out.',
   };
+}
+
+// The analysis's cluster-health method: a stamp of 2 or more is the current
+// (v2) method. No stamp means an analysis scored before the stamp existed,
+// with the earlier method — subtracting v2's parts from a v1 health called
+// 11–28 points "breadth + linking" on clusters with no hub, which v2 scores 0
+// (HS-04). Those get no breakdown.
+const CURRENT_HUB_METHOD = 2;
+function hubMethod(v) {
+  const m = /(\d+)/.exec(String(v ?? ''));
+  return m ? Number(m[1]) : null;
 }
 
 function hub(w) {
@@ -491,7 +542,10 @@ function hub(w) {
   // this breakdown cannot drift from the formula: v2 has four parts and no
   // "size" part.
   const W = CLUSTER_HEALTH_WEIGHTS;
+  const method = hubMethod(w.methodVersion);
+  const current = method !== null && method >= CURRENT_HUB_METHOD;
   const clusters = arr(w.clusters).map((c) => {
+    if (!current) return { ...c };
     const depth = num(c.meanDepth);
     const unverified = c.hubConfidence === 'suggested' || c.hubConfidence === 'reference';
     const hubPoints = c.isGap ? 0 : W.hubPresent * (unverified ? UNVERIFIED_HUB_CREDIT : 1);
@@ -514,6 +568,12 @@ function hub(w) {
   // Weakest first, so "which is weakest" is the first row, not a comparison.
   clusters.sort((a, b) => (num(a.health) ?? 101) - (num(b.health) ?? 101));
   return {
+    methodVersion: method,
+    ...(current ? {} : {
+      earlierMethod: 'This analysis carries no current-method stamp, so its cluster health was scored with the earlier '
+        + 'method. Its health figures are as stored and cannot be split into the parts of the formula below. '
+        + 'Say so if asked how a cluster\'s health breaks down, and suggest re-running the analysis for the current method.',
+    }),
     averageHealth: clusters.length ? Math.round(clusters.reduce((s, c) => s + (num(c.health) || 0), 0) / clusters.length) : null,
     // The only cluster-health formula. Answer "what are the parts / maximums"
     // from this, never from older wording.
@@ -535,7 +595,9 @@ function hub(w) {
       archivedClusters: arr(w.archivedClusters).slice(0, 120),
       archivedNote: 'Archived for this client: excluded from averageHealth, the cluster list and every count, as if they did not exist. Name them only when asked what was left out; never add them back into a figure.',
     } : {}),
-    note: 'healthParts are rebuilt from the cluster\'s hub status and click depths. Hub vocabulary breadth (max 20) and hub ↔ spoke linking (max 30) are not stored separately, so only their sum is known; never split it into two figures (± rounding).',
+    note: current
+      ? 'healthParts are rebuilt from the cluster\'s hub status and click depths. Hub vocabulary breadth (max 20) and hub ↔ spoke linking (max 30) are not stored separately, so only their sum is known; never split it into two figures (± rounding).'
+      : 'No healthParts: this analysis was scored with the earlier method, and the current formula cannot be subtracted from it.',
   };
 }
 

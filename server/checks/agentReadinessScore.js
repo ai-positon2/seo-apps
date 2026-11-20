@@ -72,6 +72,96 @@ const SCORE_BASIS = 'the agent readiness audit v5 (70 points for core access —
   + 'on-page checks — 10 for emerging standards; '
   + 'allow-all robots counts for AI bots, WebMCP detected in the page, no SearchAction)';
 const SCORE_BASIS_MARK = 'agent readiness audit v5';
+// A run stored before v5 and re-scored on read: the v5 weights over the
+// checks it stored, which kept the rules of the day they ran (AR-8). It keeps
+// the mark, so a re-scored row is never re-scored a second time.
+const RESCORED_BASIS = 'the agent readiness audit v5 weights (70 points for core access, 20 for the '
+  + 'other checks any site can do today, 10 for emerging standards), re-applied to the checks stored '
+  + 'with this run — the checks were not re-run; a check scored under a retired rule (AI bot rules, '
+  + 'WebMCP) is left out, and a page whose robots.txt was refused is not scored';
+
+// ── Stored reports written under older rules ────────────────────────────────
+//
+// Two checks changed rules after reports were stored (the client's
+// reconcileStoredReport in client/src/lib/agentReadinessReport.js marks them
+// the same way, so the page and the score agree):
+//
+//   aibots  failed any robots.txt that did not NAME an AI crawler, so a site
+//           letting every crawler in lost the check. A stored report keeps the
+//           verdict but not robots.txt's text, so it cannot be re-decided: it
+//           is "not re-checked" (olderRule) and left out of the score.
+//   webmcp  could not pass at all ("not detectable via HTTP"): the same.
+//
+// The interim aibots rule ("…and the general rules do not let every crawler
+// in") is re-read rather than left out: with robots.txt readable it was a
+// real block.
+const OLD_AIBOTS_FAIL = 'No AI-specific bot rules found in robots.txt';
+const INTERIM_AIBOTS_FAIL = /^No AI-specific bot rules found in robots\.txt, and the general rules do not let every crawler in/;
+const OLD_WEBMCP = /not detectable via HTTP/i;
+const OLDER_RULE_TECH = {
+  aibots: 'Not re-checked. This report was scored with an older rule that failed any robots.txt not naming AI crawlers, even one letting every crawler in. Re-run the audit to check whether robots.txt lets AI crawlers in.',
+  webmcp: 'Not measured. This report was scored when WebMCP could not be detected at all, so it failed on every site. Re-run the audit to check the page for a WebMCP registration.',
+};
+
+/**
+ * A stored report's HTTP checks with the retired rules marked. Returns
+ * { checks, olderRules, changed }; `checks` is the same array when nothing
+ * needed it.
+ */
+function markOlderRules(checks) {
+  const list = Array.isArray(checks) ? checks : [];
+  const robotsPassed = list.some((c) => c?.id === 'robots' && c.status === 'pass');
+  const olderRules = [];
+  let changed = false;
+  const out = list.map((c) => {
+    if (!c || c.olderRule) return c;
+    const tech = String(c.tech || '');
+    if (c.id === 'aibots' && c.status === 'fail' && INTERIM_AIBOTS_FAIL.test(tech)) {
+      changed = true;
+      return robotsPassed
+        ? { ...c, blocking: true, tech: 'robots.txt blocks AI crawlers: every crawler is refused by "User-agent: *" with "Disallow: /"' }
+        : { ...c, tech: 'robots.txt could not be read, so it states no rules for AI crawlers' };
+    }
+    if ((c.id === 'aibots' && c.status === 'fail' && tech.trim() === OLD_AIBOTS_FAIL)
+      || (c.id === 'webmcp' && c.status === 'fail' && OLD_WEBMCP.test(tech))) {
+      changed = true;
+      olderRules.push(c.id);
+      return { ...c, status: 'info', olderRule: true, tech: OLDER_RULE_TECH[c.id] };
+    }
+    return c;
+  });
+  return { checks: changed ? out : list, olderRules, changed };
+}
+
+/**
+ * Why a stored report measured a refusal rather than the site: robots.txt
+ * answered 401, 403 or 429, or nothing. Runs stored before refusals were
+ * caught (or by an old worker) scored such a page — 8x8 and Affordable
+ * Dentures read 11/100 (AR-3). Null when robots.txt was read.
+ */
+function robotsRefusal(checks) {
+  const robots = (Array.isArray(checks) ? checks : []).find((c) => c?.id === 'robots');
+  if (!robots || robots.status === 'pass') return null;
+  const m = String(robots.tech || '').trim().match(/^robots\.txt returned (401|403|429|no response)$/);
+  if (!m) return null;
+  return m[1] === 'no response' ? 'no response' : `HTTP ${m[1]}`;
+}
+
+/** The `blocked` sentence for a stored report whose robots.txt was refused. */
+function refusedBlockedText(what) {
+  return `The site refused the audit's request for robots.txt (${what}) when this report was stored, `
+    + 'so its checks read a refusal, not the site. Not measured — re-run the audit.';
+}
+
+/**
+ * True for a report written under the current rules: v5 stores the tiers'
+ * numbers (site.scoring). Only older reports are judged by the stored-data
+ * rules above; a current one already applied today's.
+ */
+function isCurrentReport(report) {
+  const s = report?.site?.scoring;
+  return Boolean(s && typeof s === 'object' && 'corePoints' in s);
+}
 
 /** 'core', 'now' or 'future'. A check not listed is treated as 'now'. */
 function tierOf(id) {
@@ -156,17 +246,18 @@ function scorePointsFor(breakdown, id, points) {
  * on-page check at its full points). Only status 'fail' counts: an 'info'
  * check is an advisory flag, not a failure, and fixing it promises nothing.
  * `httpChecks` must carry `effort` (the report's list does; the route passes
- * describeHttpChecks()).
+ * describeHttpChecks()). A check not re-checked (olderRule) is never a win:
+ * fixing a rule that was retired promises nothing (AR-7).
  */
 function quickWinProjection({ httpChecks, onPageChecks } = {}) {
   let count = 0;
   const http = asList(httpChecks).map((c) => {
-    if (c?.status !== 'fail' || c.effort !== 'quick') return c;
+    if (c?.status !== 'fail' || c.effort !== 'quick' || c.olderRule) return c;
     count += 1;
     return { ...c, status: 'pass' };
   });
   const onPage = (Array.isArray(onPageChecks) ? onPageChecks : []).map((c) => {
-    if (c?.status !== 'fail' || c.effort !== 'quick') return c;
+    if (c?.status !== 'fail' || c.effort !== 'quick' || c.olderRule) return c;
     count += 1;
     return { ...c, score: c.maxScore || 0 };
   });
@@ -203,28 +294,88 @@ function scoringSummary(breakdown) {
  * checks are all here, so the score, level and quick-win projection are worked
  * out again rather than re-running a paid audit. Returned unchanged (the same
  * object) when it lacks the check detail, was refused, or has no score.
+ *
+ * An older report is first held to what its stored data can still show: a
+ * check under a retired rule is marked "not re-checked" and left out of the
+ * score and the quick wins (markOlderRules; `olderRules` lists them and
+ * `olderRulesPoints` is how many points they could add), and a report whose
+ * robots.txt was refused is blocked, with no score (robotsRefusal).
  */
 function rescoreStoredReport(report) {
   if (!report || typeof report !== 'object' || !report.site || typeof report.site !== 'object') return report;
   if (report.blocked || report.site.blocked) return report;
   if (report.site.score === null || report.site.score === undefined) return report;
   if (!Array.isArray(report.checks) || !report.checks.length) return report;
-  // A report the page has already marked "not re-checked" (the client's
-  // reconcileStoredReport) carries the score the server gave it on read;
-  // re-scoring it here would print a different number from the screen.
+  // Already marked "not re-checked" — by this function on an earlier read, or
+  // by the page (the client's reconcileStoredReport): it carries the score it
+  // was shown with, so it is not re-scored a second time.
   if (report.checks.some((c) => c?.olderRule)) return report;
-  const breakdown = readinessScore({ httpChecks: report.checks, onPageChecks: report.onPageChecks });
+  const current = isCurrentReport(report);
+  const refusal = current ? null : robotsRefusal(report.checks);
+  if (refusal) return blockedStoredReport(report, refusedBlockedText(refusal));
+  const { checks, olderRules } = current ? { checks: report.checks, olderRules: [] } : markOlderRules(report.checks);
+  const breakdown = readinessScore({ httpChecks: checks, onPageChecks: report.onPageChecks });
   if (breakdown.score === null) return report;
   return {
     ...report,
+    checks,
+    ...(olderRules.length ? {
+      olderRules,
+      olderRulesPoints: olderRulesPoints(checks, report.onPageChecks, breakdown),
+    } : {}),
     site: {
       ...report.site,
       score: breakdown.score,
       level: levelFromScore(breakdown.score),
       scoring: scoringSummary(breakdown),
-      ...quickWinProjection({ httpChecks: report.checks, onPageChecks: report.onPageChecks }),
+      ...quickWinProjection({ httpChecks: checks, onPageChecks: report.onPageChecks }),
     },
   };
+}
+
+/** How many points the checks not re-checked could add if they passed. */
+function olderRulesPoints(checks, onPageChecks, breakdown = readinessScore({ httpChecks: checks, onPageChecks })) {
+  const best = readinessScore({
+    httpChecks: asList(checks).map((c) => (c?.olderRule ? { ...c, olderRule: false, status: 'pass' } : c)),
+    onPageChecks,
+  });
+  if (breakdown.exact === null || best.exact === null) return 0;
+  return Math.max(0, Math.round(best.exact - breakdown.exact));
+}
+
+/** A stored report that measured a refusal, in the shape a fresh refused audit has. */
+function blockedStoredReport(report, blocked) {
+  return {
+    ...report,
+    site: {
+      ...report.site,
+      score: null,
+      level: 'Blocked — not measured',
+      blocked,
+      httpScore: null,
+      onPageScore: null,
+      quickWinScore: null,
+      quickWinCount: 0,
+      scoring: undefined,
+    },
+    cats: [],
+    checks: [],
+    onPageChecks: [],
+    // Written from the refusal page ("completely locked out"), not the site.
+    cmoBrief: null,
+    blocked,
+  };
+}
+
+/**
+ * One stored page's score from its projected checks ({ blocked, checks,
+ * onPageChecks, current }), by the same rules as rescoreStoredReport.
+ * Returns { score, blocked } — score null when nothing can be scored.
+ */
+function storedChecksScore({ checks, onPageChecks, current = false } = {}) {
+  if (!current && robotsRefusal(checks)) return { score: null, blocked: true };
+  const marked = current ? asList(checks) : markOlderRules(checks).checks;
+  return { score: readinessScore({ httpChecks: marked, onPageChecks }).score, blocked: false };
 }
 
 module.exports = {
@@ -236,6 +387,15 @@ module.exports = {
   FUTURE_POINTS,
   SCORE_BASIS,
   SCORE_BASIS_MARK,
+  RESCORED_BASIS,
+  OLD_AIBOTS_FAIL,
+  markOlderRules,
+  robotsRefusal,
+  refusedBlockedText,
+  isCurrentReport,
+  olderRulesPoints,
+  blockedStoredReport,
+  storedChecksScore,
   tierOf,
   groupOf,
   readinessScore,

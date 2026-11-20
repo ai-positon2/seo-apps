@@ -103,6 +103,9 @@ const SUITES = [
   'modules/projects/__tests__/pageRollup.test.js',
   // Stored Agent Readiness runs are re-scored on read with the current formula.
   'modules/projects/__tests__/agentReadinessRescore.test.js',
+  // Stored SEO & GEO pages re-scored on read (bot walls unscored), the cards'
+  // evidence lines and blocked state, and the worker's code-version guard.
+  'modules/projects/__tests__/storedRescore.test.js',
   'modules/projects/__tests__/auditSpread.test.js',
   'modules/projects/__tests__/scoreChange.test.js',
   'modules/contentArchitect/__tests__/clusterHealth.test.js',

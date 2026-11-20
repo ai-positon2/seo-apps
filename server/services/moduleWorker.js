@@ -22,6 +22,7 @@
 const os = require('os');
 const moduleQueue = require('./moduleQueue');
 const moduleScheduler = require('./moduleScheduler');
+const codeVersion = require('./codeVersion');
 const { isDatabaseConfigured } = require('./db');
 
 const CLAIM_INTERVAL_MS = Number(process.env.MODULE_WORKER_POLL_MS) || 5_000;
@@ -29,9 +30,12 @@ const REAP_INTERVAL_MS = Number(process.env.MODULE_WORKER_REAP_MS) || 60_000;
 const SCHEDULE_INTERVAL_MS = Number(process.env.MODULE_WORKER_SCHEDULE_MS) || 60_000;
 const HEARTBEAT_INTERVAL_MS = Number(process.env.MODULE_WORKER_HEARTBEAT_MS) || 30_000;
 
-/** Identifies this replica in the run row. Host + pid is enough to find it. */
+/**
+ * Identifies this replica in the run row. Host + pid is enough to find it;
+ * the short commit after the @ says which build it is running (SG-2).
+ */
 function workerId() {
-  return process.env.MODULE_WORKER_ID || `${os.hostname()}:${process.pid}`;
+  return `${process.env.MODULE_WORKER_ID || `${os.hostname()}:${process.pid}`}@${codeVersion.shortVersion()}`;
 }
 
 /**
@@ -86,6 +90,9 @@ function startLoops({ executors = {}, moduleKeys = null } = {}) {
   let busy = false;
 
   console.log(`[moduleWorker] ${id} claiming: ${keys.join(', ') || '(nothing)'}`);
+  // Said at start as well as on every refused claim (moduleQueue.claimNext).
+  const version = codeVersion.claimCheck();
+  if (!version.ok) console.warn(`[moduleWorker] ${id} will not claim jobs: ${version.reason}.`);
 
   // Claim loop. One job at a time per replica: the capture work inside is
   // already parallel across engines under its own gates, and a second

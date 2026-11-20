@@ -972,5 +972,22 @@ test('roadwaymoving.com is matched as "Roadway Moving" and is tracked in the oth
   assert.strictEqual(others.list[0].tracked, true, 'a stem match counts as tracked even with no site cited');
 });
 
+section('Deltas compare the same questions (AV-16)');
+
+test('share of voice does not move because a new question was added', () => {
+  const both = 'Acme Dental and Rival Dental are both well reviewed.';
+  const engines = ['openai', 'claude', 'gemini'];
+  const prev = engines.map((engine, i) => cap({ id: `a${i}`, promptId: 'p1', engine, answerText: both, capturedAt: ago(40) }));
+  const now = [
+    ...engines.map((engine, i) => cap({ id: `b${i}`, promptId: 'p1', engine, answerText: both, capturedAt: ago(1) })),
+    // Asked only this period: names Acme alone, which lifts the FULL period's share.
+    ...engines.map((engine, i) => cap({ id: `c${i}`, promptId: 'p2', engine, answerText: 'Acme Dental places implants.', capturedAt: ago(1) })),
+  ];
+  const out = report.build({ captures: [...prev, ...now], prompts: PROMPTS, brand: BRAND, competitors: [RIVAL] });
+  const sov = out.headline.shareOfMentions;
+  assert.ok(sov.value > 0.5, `the full period shows the new question, got ${sov.value}`);
+  assert.strictEqual(sov.delta, 0, "no move over the one question both periods asked (it was +16.7 pts)");
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;

@@ -34,7 +34,7 @@ import {
 } from './reportRegistry';
 import { InfoDot, Legend } from '../explain';
 import { aivisLiteWorking } from '../chat/screenWorking';
-import { standingOf, emptyHeadline } from './standing';
+import { standingOf, emptyHeadline, mentionPhrase } from './standing';
 import { HIDE } from '../minimal/hide';
 
 // ── Shared pieces ──────────────────────────────────────────────────────────
@@ -157,20 +157,6 @@ function DetailRow({ left, right, muted }) {
   );
 }
 
-/** A thin proportional bar — used for the score's four weighted factors. */
-function WeightBar({ pct, dim }) {
-  return (
-    <div style={{ height: 5, borderRadius: 3, background: 'var(--neutral-800)', overflow: 'hidden', marginTop: 3 }}>
-      <div style={{
-        height: '100%',
-        width: `${Math.max(0, Math.min(100, pct))}%`,
-        background: dim ? 'var(--text-3)' : 'var(--primary)',
-      }}
-      />
-    </div>
-  );
-}
-
 /**
  * The real data behind one metric tile. Every branch reads fields already on
  * `report` — nothing here computes a number the server didn't already hand
@@ -178,36 +164,6 @@ function WeightBar({ pct, dim }) {
  */
 function metricDetail(key, report) {
   switch (key) {
-    case 'score': {
-      const rows = report.headline.scoreBreakdown || [];
-      return (
-        <div>
-          {rows.map((r) => (
-            <div key={r.key} style={{ padding: '6px 0' }}>
-              <div style={DL_ROW}>
-                <span>{r.label} <span style={{ color: 'var(--text-3)' }}>({r.weight}% weight)</span></span>
-                <span style={{ fontFamily: 'var(--font-mono)' }}>{r.included ? r.display : 'not counted'}</span>
-              </div>
-              <WeightBar pct={r.included ? r.value : 0} dim={!r.included} />
-            </div>
-          ))}
-          {report.headline.score.note && (
-            <Muted size={11} style={{ display: 'block', marginTop: 8 }}>{report.headline.score.note}</Muted>
-          )}
-        </div>
-      );
-    }
-    case 'avgScore': {
-      const runs = [...(report.trendAllRuns || [])].reverse().slice(0, 8);
-      if (!runs.length) return <Muted size={12}>No completed run has a score yet.</Muted>;
-      return (
-        <div>
-          {runs.map((r) => (
-            <DetailRow key={r.runId} left={new Date(r.at).toLocaleDateString()} right={r.score.display} />
-          ))}
-        </div>
-      );
-    }
     case 'namedRate':
     case 'groundedRate': {
       const rows = report.byEngine || [];
@@ -291,17 +247,12 @@ function metricDetail(key, report) {
 // What each metric means, in plain words, for its "i": what it is, how it is
 // counted, and what a good result looks like. The one-liner under an opened
 // tile (METRIC_INFO) stays; this is the longer explanation.
+//
+// There is no 0–100 "visibility score" here any more (D10a): it blended the
+// named rate with position, tone and citations earned only from the answers
+// that named you, and read 43–54 beside named rates of 5–31%. The headline is
+// the named rate; the rest qualify it.
 const METRIC_HELP = {
-  score: {
-    what: 'One 0–100 number for how visible you are in AI answers.',
-    how: 'Blends how often you are mentioned, where you appear, how you are described, and how often your site is cited.',
-    good: 'Above 60 means AI regularly includes you; under 20 means it rarely does.',
-  },
-  avgScore: {
-    what: 'Your visibility score averaged over every measurement this project has run.',
-    how: 'The same 0–100 score, across all runs rather than just the latest.',
-    good: 'Rising over time means your AI visibility is improving.',
-  },
   namedRate: {
     what: 'How often AI mentions your brand when it answers the questions your customers ask.',
     how: 'Out of every AI answer we could check, the share that named you.',
@@ -314,7 +265,7 @@ const METRIC_HELP = {
   },
   citationRate: {
     what: 'How often AI links to your own website as a source, not just mentions your name.',
-    how: 'Out of the answers that named you, the share that cited a page on your site.',
+    how: 'Out of all the answers we could measure (whether or not they named you), the share that cited a page on your site.',
     good: 'Higher is better. Citations send traffic and make AI trust your content.',
   },
   mentionRank: {
@@ -576,15 +527,6 @@ const RATE_STAGES = [
 ];
 const rateStageFor = (rate) => (typeof rate === 'number' ? RATE_STAGES.find((s) => rate < s.max) : null);
 
-/** "1 in 10 AI answers mention you" — the named rate as a reader says it. */
-function mentionPhrase(rate) {
-  if (rate === 0) return 'no AI answer mentions you yet.';
-  if (rate >= 0.95) return 'almost every AI answer mentions you.';
-  const inTen = Math.round(rate * 10);
-  if (inTen === 0) return 'fewer than 1 in 10 AI answers mention you.';
-  return `${inTen} in 10 AI answers mention you.`;
-}
-
 /** The score as a large ring, filled to the score in the stage's colour. */
 function ScoreRing({ score, display, color, label, caption = 'VISIBILITY / 100' }) {
   const size = 210; const stroke = 16; const r = (size - stroke) / 2; const c = 2 * Math.PI * r;
@@ -736,7 +678,7 @@ export function OverviewReport({ report }) {
   // Rank, ties, the verdict pill and the sentence under the headline — see
   // standing.js. The verdict is gated on having something to compare against,
   // and a tie or an all-zero table is never 'LEADING'.
-  const { ranked, verdict, sentence: standingSentence } = standingOf(report);
+  const { ranked, verdict, sentence: standingSentence, comparable } = standingOf(report);
   const clientRow = ranked.find((b) => b.isClient) || null;
   const weakest = [...(report.byQuestion || [])]
     .filter((q) => q.state !== 'not_measured')
@@ -748,7 +690,8 @@ export function OverviewReport({ report }) {
   // Position, sentiment and citations qualify the rate; they are not blended in.
   const factor = (key) => (report.headline.scoreBreakdown || []).find((f) => f.key === key) || null;
   const qualifiers = [
-    factor('rank')?.included ? { label: 'Usual position when named', value: factor('rank').display } : null,
+    // '#1.0' against rivals no answer names is not a position (AV-1).
+    comparable && factor('rank')?.included ? { label: 'Usual position when named', value: factor('rank').display } : null,
     factor('perception')?.included ? { label: 'How warmly described', value: `${factor('perception').display}/100` } : null,
     factor('cited')?.included ? { label: 'Cited as a source', value: `${factor('cited').display} of answers` } : null,
   ].filter(Boolean);
@@ -865,7 +808,7 @@ export function OverviewReport({ report }) {
 
         <FadingRule style={{ margin: '16px 0' }} />
 
-        <Kicker>The details behind the score — tap a metric for its breakdown, or “i” for what it means</Kicker>
+        <Kicker>The details behind the figure — tap a metric for its breakdown, or “i” for what it means</Kicker>
         <div style={{ marginTop: 10 }}>
           <ExpandableMetricStrip
             report={report}
@@ -880,7 +823,6 @@ export function OverviewReport({ report }) {
 
         <span {...HIDE} style={{ display: 'contents' }}>
           <Basis>{report.meta.basis}</Basis>
-          {report.headline.score.note ? <Basis>{report.headline.score.note}</Basis> : null}
         </span>
       </Card>
 
@@ -1086,6 +1028,17 @@ function SourceRow({ g, top }) {
 
 // ── 2. Insights ────────────────────────────────────────────────────────────
 
+// The named rate leads, with the count it rests on ("5 of 178 answers") —
+// the 0–100 "Visibility score" and "Average score (all runs)" tiles are gone
+// (D10a, AV-2/AV-4): the same answers read 14.9 on one and 43.9 on the other.
+function namedWithCount(report) {
+  const m = report.headline.namedRate;
+  const client = (report.brands || []).find((b) => b.isClient);
+  const of = report.meta?.answersMeasured;
+  if (!m || m.value === null || m.value === undefined || !client || !of) return m;
+  return { ...m, note: m.note || `${client.named} of ${of} answers named you.` };
+}
+
 export function InsightsReport({ report }) {
   const trend = report.trend?.length > 1 ? report.trend : report.trendAllRuns;
   const scoped = report.trend?.length > 1;
@@ -1097,9 +1050,7 @@ export function InsightsReport({ report }) {
         <ExpandableMetricStrip
           report={report}
           tiles={[
-            { key: 'score', label: 'Visibility score', metric: report.headline.score },
-            { key: 'avgScore', label: 'Average score (all runs)', metric: report.headline.avgScore },
-            { key: 'namedRate', label: 'Mentioned in AI answers', metric: report.headline.namedRate },
+            { key: 'namedRate', label: 'Mentioned in AI answers', metric: namedWithCount(report) },
             { key: 'shareOfMentions', label: 'Share of voice', metric: report.headline.shareOfMentions },
             { key: 'mentionRank', label: 'Average position', metric: report.headline.mentionRank },
             { key: 'coverage', label: 'Answers checked', metric: report.meta.coverage },

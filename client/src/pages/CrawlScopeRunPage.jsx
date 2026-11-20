@@ -478,6 +478,15 @@ export default function CrawlScopeRunPage() {
     };
   }, [effectivePages, scoredFindings, serverHealth]);
 
+  // The same crawl scored WITH the hidden checks, for the counter-figure beside
+  // the ring ("2 checks hidden (+11 points; 71 with them)", TA-3). Not on a
+  // capped run, whose local list is partial; the dashboard card carries it.
+  const scoreWithHidden = useMemo(() => {
+    if (!hiddenSet.size || serverHealth || findings === scoredFindings) return null;
+    const all = healthMetrics(withEffectiveIssues(pages, findings), findings);
+    return Number.isFinite(all.health) ? all.health : null;
+  }, [hiddenSet, serverHealth, findings, scoredFindings, pages]);
+
   const pageGroups = useMemo(() => issueGroups(effectivePages, scoredFindings), [effectivePages, scoredFindings]);
   const siteGroups = useMemo(() => siteScopedGroups(scoredFindings), [scoredFindings]);
   const catalogById = useMemo(() => new Map(catalog.map((c) => [c.id, c])), [catalog]);
@@ -860,15 +869,15 @@ export default function CrawlScopeRunPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findingsCap, id]);
 
-  const onHideCheck = useCallback(async (ruleId) => {
+  const onHideCheck = useCallback(async (ruleId, reason = null) => {
     if (!runProjectId || !ruleId) return;
     const wasHidden = hiddenSet.has(ruleId);
-    setHiddenChecks((prev) => addHidden(prev, { ruleId, hiddenBy: null, hiddenAt: new Date().toISOString(), reason: null }));
+    setHiddenChecks((prev) => addHidden(prev, { ruleId, hiddenBy: null, hiddenAt: new Date().toISOString(), reason }));
     markHiding(ruleId, true);
     // The problem's own page closes: the check it describes is no longer listed.
     if (openIssueId === ruleId) navigate(hrefWith({ issue: null }), { replace: true, state: location.state });
     try {
-      const body = await projectsApi.hideCheck(runProjectId, ruleId);
+      const body = await projectsApi.hideCheck(runProjectId, ruleId, reason);
       if (Array.isArray(body?.hiddenChecks)) setHiddenChecks(body.hiddenChecks);
       const title = catalogById.get(ruleId)?.title || ruleId;
       toast.add({ title: `“${title}” hidden`, description: 'It no longer counts in this client’s score, on any crawl.' });
@@ -1327,7 +1336,7 @@ export default function CrawlScopeRunPage() {
           onReview={onReview}
           onBulkReview={onBulkReview}
           onExport={exportFindings}
-          onHide={hideHandler ? () => hideHandler(openGroup.id) : null}
+          onHide={hideHandler ? (why) => hideHandler(openGroup.id, why) : null}
           canHide={canHide}
           hiding={hiding.has(openGroup.id)}
         />
@@ -1398,6 +1407,7 @@ export default function CrawlScopeRunPage() {
               onOpenIssue={openIssue}
               issueHref={issueHref}
               hiddenChecks={hiddenRows}
+              scoreWithHidden={scoreWithHidden}
             />
           )}
 

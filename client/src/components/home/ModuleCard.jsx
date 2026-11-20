@@ -11,6 +11,7 @@ import { TAGS } from '../../toolsMeta';
 import { InfoDot } from '../explain';
 import { scoreBandColor } from '../../lib/scoreVerdict';
 import { HIDE } from '../minimal/hide';
+import { cardEvidenceLine, cardAdjustmentNote, cardSupportLine, geoHoldLine } from './cardEvidence';
 
 // Which explainer each module's card carries. The two AI Visibility modules
 // answer the same question, so they share one.
@@ -117,6 +118,11 @@ function headlineNumber(module) {
   if (module.status === 'needs_setup') {
     return { text: '—', unit: 'no competitors yet', color: 'var(--text-3)', barWidth: null };
   }
+  // The site refused our checks: nothing was measured, so no number and no red
+  // rule — a refusal is not a bad score (AR-3).
+  if (module.blocked === true) {
+    return { text: '—', unit: 'Blocked — not measured', color: 'var(--text-3)', barWidth: null };
+  }
   // Competitor Research and AI Visibility: a percentage, not a 0-100 score, so
   // it is not banded green/amber/red — a share is a measurement, not a grade.
   if (module.metric) {
@@ -174,7 +180,19 @@ function blurbLines(module) {
   // What the number covers comes first ("2,663 of 10,000 crawled pages scored",
   // "10 answers from 1 of 3 AI engines"), so a partial measurement never reads
   // as the whole site.
-  return { lead: module.headline, support: [module.coverage, module.detail].filter(Boolean).join(' · ') || null };
+  //
+  // The date and coverage now sit on their own visible line (cardEvidence.js),
+  // so the hidden support line keeps only what that line does not already say.
+  const evidence = cardEvidenceLine(module);
+  const adjustment = cardAdjustmentNote(module);
+  const geoHold = geoHoldLine(module);
+  return {
+    lead: module.headline,
+    evidence,
+    adjustment,
+    geoHold,
+    support: cardSupportLine(module, [evidence, adjustment, geoHold]),
+  };
 }
 
 export default function ModuleCard({ module, onRun, crawlLive = false }) {
@@ -187,9 +205,11 @@ export default function ModuleCard({ module, onRun, crawlLive = false }) {
   // read "Healthy" above a red 3/100. Running, queued, failed and unscored
   // modules still show their run status; an interrupted run keeps its "Partial".
   const finished = module.status === 'completed' || module.status === 'completed_with_errors';
-  const verdict = finished && module.metric
-    ? { tone: 'muted', label: module.metric.tag }
-    : finished && module.scored ? scoreVerdict(module.score) : null;
+  const verdict = module.blocked === true
+    ? { tone: 'warn', label: 'Blocked' }
+    : finished && module.metric
+      ? { tone: 'muted', label: module.metric.tag }
+      : finished && module.scored ? scoreVerdict(module.score) : null;
   const tone = verdict ? verdict.tone : (MODULE_STATUS_TONE[module.status] || 'muted');
   const statusLabel = verdict ? verdict.label : (MODULE_STATUS_LABEL[module.status] || module.status);
   const tint = TAG_TONES[tone] || TAG_TONES.muted;
@@ -409,6 +429,26 @@ export default function ModuleCard({ module, onRun, crawlLive = false }) {
         {blurb.lead && (
           <span style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.45 }}>
             {blurb.lead}
+          </span>
+        )}
+        {/* When, and over what — visible in the default view too (TA-6,
+            OV-10, SG-7): a 47-day-old crawl or a homepage-only score must not
+            read as a fresh, whole-site result. */}
+        {blurb.evidence && (
+          <span style={{ fontSize: 11, color: 'var(--text-3)', lineHeight: 1.45 }}>
+            {blurb.evidence}
+          </span>
+        )}
+        {/* A score moved by hand says so beside it (TA-3, HS-11), and so
+            does a GEO side held by a rule (SG-3). */}
+        {blurb.adjustment && (
+          <span style={{ fontSize: 11, color: 'var(--viz-warn)', lineHeight: 1.45 }}>
+            {blurb.adjustment}
+          </span>
+        )}
+        {blurb.geoHold && (
+          <span style={{ fontSize: 11, color: 'var(--text-2)', lineHeight: 1.45 }}>
+            {blurb.geoHold}
           </span>
         )}
         {blurb.support && (

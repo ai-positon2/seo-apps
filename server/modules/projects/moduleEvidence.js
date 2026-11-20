@@ -24,6 +24,19 @@
 const db = require('../../services/db');
 const auditEvents = require('../../services/auditEvents');
 const agentScore = require('../../checks/agentReadinessScore');
+const codeVersion = require('../../services/codeVersion');
+
+/**
+ * A run payload with the commit that wrote it (`codeVersion`), so a run can
+ * always be traced to the build that scored it (SG-2). Only an object payload
+ * is stamped: a null one stays null, since readers take a payload to mean a
+ * stored report.
+ */
+function stamped(payload) {
+  return payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? { ...payload, codeVersion: codeVersion.codeVersion() }
+    : payload;
+}
 
 // 'ai_visibility_prompts' is not a module with a card and a score — it is the
 // prompt-set GENERATION job (server/modules/aiVisibility/generate.js), which
@@ -215,6 +228,7 @@ async function startRun({
         // card cannot tell "waiting ten minutes for a queued crawl" from
         // "started and stuck", and it said "Starting the first page" for both.
         followingCrawlRunId,
+        codeVersion: codeVersion.codeVersion(),
       },
     });
   } catch (error) {
@@ -252,7 +266,7 @@ async function completeRun({
   }
 
   const normalized = (Array.isArray(findings) ? findings : []).map(normalizeFinding);
-  const { payload: trimmed, truncated } = trimPayload(payload);
+  const { payload: trimmed, truncated } = trimPayload(stamped(payload));
 
   let data;
   try {
@@ -349,7 +363,7 @@ async function refreshRunAggregate(runId, { basis = null } = {}) {
     })),
   };
 
-  const { payload: trimmed, truncated } = trimPayload(payload);
+  const { payload: trimmed, truncated } = trimPayload(stamped(payload));
 
   let data;
   try {
@@ -448,6 +462,8 @@ async function latestByModule(projectId) {
               payload->>'note' as "note",
               payload->>'cardNote' as "cardNote",
               payload->>'interrupted' as "interrupted",
+              payload->>'reason' as "reason",
+              payload->>'codeVersion' as "codeVersion",
               case
                 when module_key = 'hub_spoke' then coalesce(
                   (select ca.id from content_architect_projects ca
@@ -520,6 +536,10 @@ async function latestByModule(projectId) {
   // summary and the report downloads all read the current formula.
   const agent = byModule.get('agent_readiness');
   if (agent?.terminal) [agent.terminal] = await rescoreAgentRuns([agent.terminal]);
+  // SEO & GEO pages scored before the bot-wall detector and the v2 scoring,
+  // the same way (rescoreSeoGeoRuns, SG-1/SG-2).
+  const seoGeo = byModule.get('seo_geo');
+  if (seoGeo?.terminal) [seoGeo.terminal] = await rescoreSeoGeoRuns([seoGeo.terminal]);
 
   // Hub and Spoke topics archived for this client are left out of its score,
   // counts and findings, on read (archivedClusters.js). The same row back when
@@ -534,7 +554,36 @@ async function latestByModule(projectId) {
     const failed = aiVisibilitySetupFailure(setup.terminal);
     if (failed) byModule.set('ai_visibility_lite', { terminal: failed, inFlight: null });
   }
+
+  // A failed measurement over a project with no questions failed for that
+  // reason, whatever the worker wrote: SoundHound's five runs read "Worker
+  // stopped responding" while setup had written none (AV-14).
+  const aiv = byModule.get('ai_visibility_lite');
+  if (aiv?.terminal?.status === 'failed' && !aiv.terminal.setupFailed && !aiv.inFlight) {
+    aiv.terminal = await withNoQuestions(projectId, aiv.terminal);
+  }
   return byModule;
+}
+
+const NO_QUESTIONS_LINE = 'No questions written — redo setup';
+
+/** A failed AI Visibility run marked `noQuestions` when the project has no active question. */
+async function withNoQuestions(projectId, terminal) {
+  let row;
+  try {
+    row = await db.maybeOne(
+      `select count(*)::int as n from aiv_lite_prompts where project_id = $1 and active`, [projectId]);
+  } catch (error) {
+    if (!isMissingTable(error)) console.error('[moduleEvidence.withNoQuestions]', String(error.message).split('\n')[0]);
+    return terminal;
+  }
+  if (!row || Number(row.n) !== 0) return terminal;
+  return {
+    ...terminal,
+    noQuestions: true,
+    error: `${NO_QUESTIONS_LINE}. Setup finished without writing any questions, so there was nothing to ask `
+      + 'the AI engines. Regenerate the questions, or add them yourself, on Setup & runs.',
+  };
 }
 
 /** Run history for one module of one project, newest first. */
@@ -550,8 +599,9 @@ async function listRuns(projectId, moduleKey, { limit = 25 } = {}) {
         limit $3`,
       [projectId, moduleKey, Math.min(Number(limit) || 25, 100)]
     );
-    // Agent Readiness scores stored under an older formula, re-scored on read.
-    return moduleKey === 'agent_readiness' ? await rescoreAgentRuns(rows) : rows;
+    // Agent Readiness and SEO & GEO scores stored under older rules, re-scored on read.
+    if (moduleKey === 'agent_readiness') return await rescoreAgentRuns(rows);
+    return moduleKey === 'seo_geo' ? await rescoreSeoGeoRuns(rows) : rows;
   } catch (error) {
     fail('listRuns', error);
   }
@@ -565,6 +615,7 @@ async function getRun(projectId, runId) {
       `select * from project_module_runs where project_id = $1 and id = $2`,
       [projectId, runId]
     );
+    if (row?.module_key === 'seo_geo') return (await rescoreSeoGeoRuns([row]))[0];
     return row?.module_key === 'agent_readiness' ? (await rescoreAgentRuns([row]))[0] : row;
   } catch (error) {
     fail('getRun', error);
@@ -817,6 +868,7 @@ async function salvageInterruptedRun(row) {
     counts: rollup.counts,
     findings: rollup.findings,
       payload: {
+      codeVersion: codeVersion.codeVersion(),
       pagesAudited: rollup.totalPages,
       pagesScored: rollup.scoredPages,
       interrupted: true,
@@ -911,7 +963,7 @@ async function completePageRun({
   if (!db.isDatabaseConfigured()) throw notConfigured();
 
   const normalized = (Array.isArray(findings) ? findings : []).map(normalizeFinding);
-  const { payload: trimmed, truncated } = trimPayload(payload);
+  const { payload: trimmed, truncated } = trimPayload(stamped(payload));
   const hasScore = score !== null && score !== undefined && Number.isFinite(Number(score));
 
   try {
@@ -970,8 +1022,9 @@ async function pageRunsForRun(runId, { withFindings = false } = {}) {
         order by ordinal asc`,
       [runId]
     );
-    // Agent Readiness pages are scored with the current formula.
-    return await rescoreAgentPages(rows);
+    // Agent Readiness pages are scored with the current formula, SEO & GEO
+    // pages with today's detector and scoring.
+    return await rescoreSeoGeoPages(await rescoreAgentPages(rows));
   } catch (error) {
     if (isMissingTable(error)) {
       if (!warnedMissingPageRuns) {
@@ -1053,11 +1106,11 @@ async function followedCrawlRunId(runId) {
 async function getPageRun(projectId, pageRunId) {
   if (!db.isDatabaseConfigured()) return null;
   try {
-    // An Agent Readiness report is scored with the current formula on read.
-    return rescoreAgentPageRow(await db.maybeOne(
+    // An Agent Readiness or SEO & GEO report is scored with today's rules on read.
+    return rescoreSeoGeoPageRow(rescoreAgentPageRow(await db.maybeOne(
       `select * from project_module_page_runs where project_id = $1 and id = $2`,
       [projectId, pageRunId]
-    ));
+    )));
   } catch (error) {
     fail('getPageRun', error);
   }
@@ -1234,10 +1287,15 @@ function reconcilePageRun(row, rollup = null) {
 
 // The checks of a stored page report, projected small: the dashboard reads
 // these for every page of a run and has no use for the rest of the payload.
+// `tech` rides along for the robots and aibots/webmcp checks only: it is what
+// says a check ran under a retired rule or that robots.txt was refused
+// (agentScore.storedChecksScore). `current` is a report written under v5.
 const agentChecksSql = (col) => `case when jsonb_typeof(${col}->'native'->'checks') = 'array' then jsonb_build_object(
     'blocked', ${col}->'native'->'blocked',
+    'current', coalesce((${col}->'native'->'site'->'scoring') ? 'corePoints', false),
     'checks', (select jsonb_agg(jsonb_build_object('id', c->'id', 'status', c->'status',
-                 'effort', c->'effort', 'olderRule', c->'olderRule'))
+                 'effort', c->'effort', 'olderRule', c->'olderRule',
+                 'tech', case when c->>'id' in ('robots', 'aibots', 'webmcp') then c->'tech' end))
                  from jsonb_array_elements(${col}->'native'->'checks') c),
     'onPageChecks', case when jsonb_typeof(${col}->'native'->'onPageChecks') = 'array' then (
                  select jsonb_agg(jsonb_build_object('id', c->'id', 'status', c->'status', 'effort', c->'effort',
@@ -1248,10 +1306,14 @@ const agentChecksSql = (col) => `case when jsonb_typeof(${col}->'native'->'check
 const LEVEL_BAND = /^Level \d\b/;
 const isScoredValue = (v) => v !== null && v !== undefined && Number.isFinite(Number(v));
 
+const AGENT_BLOCKED_BAND = 'Blocked — not measured';
+
 /**
  * One page's score under the current formula, from its stored checks
- * ({ blocked, checks, onPageChecks }). An unscored page stays unscored; a page
- * without the checks keeps its stored score (`rescored: false`).
+ * ({ blocked, checks, onPageChecks, current }). An unscored page stays
+ * unscored; a page without the checks keeps its stored score
+ * (`rescored: false`). A check under a retired rule is left out, and a page
+ * whose robots.txt was refused is not scored (`blocked: true`, AR-3).
  */
 function agentPageScore(stored, storedChecks) {
   if (!isScoredValue(stored)) return { score: stored ?? null, rescored: false };
@@ -1259,8 +1321,11 @@ function agentPageScore(stored, storedChecks) {
   if (!c || c.blocked || !Array.isArray(c.checks) || !c.checks.length) {
     return { score: Number(stored), rescored: false };
   }
-  const { score } = agentScore.readinessScore({ httpChecks: c.checks, onPageChecks: c.onPageChecks });
-  return score === null ? { score: Number(stored), rescored: false } : { score, rescored: true };
+  const r = agentScore.storedChecksScore({
+    checks: c.checks, onPageChecks: c.onPageChecks, current: Boolean(c.current),
+  });
+  if (r.blocked) return { score: null, rescored: true, blocked: true };
+  return r.score === null ? { score: Number(stored), rescored: false } : { score: r.score, rescored: true };
 }
 
 /** A stored page payload ({ native, site, cats }) with its report re-scored. */
@@ -1268,7 +1333,13 @@ function rescoreAgentPayload(payload) {
   if (!payload || typeof payload !== 'object' || !payload.native) return payload;
   const native = agentScore.rescoreStoredReport(payload.native);
   if (native === payload.native) return payload;
-  return { ...payload, native, ...(payload.site ? { site: native.site } : {}) };
+  return {
+    ...payload,
+    native,
+    ...(payload.site ? { site: native.site } : {}),
+    // Refused on read: the shape a refused audit is stored in.
+    ...(native.blocked && !payload.native.blocked ? { cats: [], blocked: native.blocked } : {}),
+  };
 }
 
 /** A band that is a readiness level follows the score; any other wording is kept. */
@@ -1281,13 +1352,27 @@ function agentBand(band, score) {
 function rescoreAgentPageRow(row, storedChecks = undefined) {
   if (!row || row.module_key !== 'agent_readiness') return row;
   const out = { ...row };
+  let blocked = false;
   if (row.payload?.native) {
     out.payload = rescoreAgentPayload(row.payload);
     if (isScoredValue(row.score) && isScoredValue(out.payload.native?.site?.score)) {
       out.score = Number(out.payload.native.site.score);
     }
+    blocked = isScoredValue(row.score) && Boolean(out.payload.native?.blocked) && !row.payload.native.blocked;
   } else if (storedChecks !== undefined) {
-    out.score = agentPageScore(row.score, storedChecks).score;
+    const r = agentPageScore(row.score, storedChecks);
+    out.score = r.score;
+    blocked = Boolean(r.blocked);
+  }
+  if (blocked) {
+    // The same shape auditPageAgentReadiness gives a refused page.
+    out.score = null;
+    out.score_max = null;
+    out.band = AGENT_BLOCKED_BAND;
+    if ('error' in row || row.payload?.native) {
+      out.error = 'The site refused the audit’s request for robots.txt when this page was audited. Not scored.';
+    }
+    return out;
   }
   out.band = agentBand(row.band, out.score);
   return out;
@@ -1371,23 +1456,26 @@ async function rescoreAgentRuns(rows) {
       const rescored = pages.map((p) => {
         const r = agentPageScore(p.score, p.storedChecks);
         if (isScoredValue(p.score) && !r.rescored) complete = false;
-        return { id: p.id, status: p.status, score: r.score };
+        return {
+          id: p.id, status: p.status, score: r.score,
+          ...(r.blocked ? { band: AGENT_BLOCKED_BAND, blocked: true } : {}),
+        };
       });
       const rollup = aggregatePages(rescored);
-      if (rollup.mean === null) return row;
+      // Every page refused: nothing was measured, so the run has no score.
+      if (rollup.mean === null) return rescored.some((p) => p.blocked) ? agentBlockedRun(row, rescored) : row;
       const out = { ...row, score: rollup.mean };
+      // Re-weighted from the stored checks, which were not re-run (AR-8).
       if (complete) {
         out.score_basis = /^Mean of \d+ page score\(s\)/.test(String(row.score_basis || ''))
-          ? rollupBasis(rollup, agentScore.SCORE_BASIS) : agentScore.SCORE_BASIS;
+          ? rollupBasis(rollup, agentScore.RESCORED_BASIS) : agentScore.RESCORED_BASIS;
       }
-      if (Array.isArray(row.payload?.pages)) {
-        const byId = new Map(rescored.map((p) => [p.id, p.score]));
-        out.payload = {
-          ...row.payload,
-          pages: row.payload.pages.map((p) => (byId.has(p?.pageRunId)
-            ? { ...p, score: byId.get(p.pageRunId), band: agentBand(p.band, byId.get(p.pageRunId)) } : p)),
-        };
+      // A refused page leaves the mean and the coverage line counts it out.
+      if (rescored.some((p) => p.blocked) && typeof row.band === 'string'
+        && /^\d+ (?:of \d+ )?pages? (?:audited|scored)$/.test(row.band.trim())) {
+        out.band = rollupBand(rollup);
       }
+      if (Array.isArray(row.payload?.pages)) out.payload = withPageScores(row.payload, rescored);
       return out;
     }
 
@@ -1395,14 +1483,318 @@ async function rescoreAgentRuns(rows) {
     const parent = parentRows.find((p) => p.id === row.id);
     const r = agentPageScore(row.score, parent?.storedChecks);
     if (!r.rescored) return row;
+    if (r.blocked) return agentBlockedRun(row, []);
     return {
       ...row,
       score: r.score,
-      score_basis: agentScore.SCORE_BASIS,
+      score_basis: agentScore.RESCORED_BASIS,
       band: agentBand(row.band, r.score),
       ...(row.payload?.native ? { payload: rescoreAgentPayload(row.payload) } : {}),
     };
   });
+}
+
+/** A payload's page list with re-scored pages' scores and bands ({ id, score, band? }). */
+function withPageScores(payload, rescored) {
+  const byId = new Map(rescored.map((p) => [p.id, p]));
+  return {
+    ...payload,
+    pages: payload.pages.map((p) => {
+      const r = byId.get(p?.pageRunId);
+      if (!r) return p;
+      return { ...p, score: r.score, band: r.band || agentBand(p.band, r.score) };
+    }),
+  };
+}
+
+/**
+ * A run where every scored page measured a refusal, on read: no score, the
+ * card reads "Blocked — not measured" (`blocked`), as a refused run does now.
+ */
+function agentBlockedRun(row, rescored) {
+  return {
+    ...row,
+    score: null,
+    score_max: null,
+    score_basis: null,
+    band: AGENT_BLOCKED_BAND,
+    blocked: true,
+    // Its findings describe the refusal, not the site.
+    counts: countsFor([]),
+    findings: [],
+    cardNote: 'The site refused the audit’s request for robots.txt, so nothing was measured. Re-run the audit.',
+    ...(Array.isArray(row.payload?.pages) ? { payload: withPageScores(row.payload, rescored) } : {}),
+    ...(row.payload?.native ? { payload: rescoreAgentPayload(row.payload) } : {}),
+  };
+}
+
+// ── SEO & GEO: stored pages re-scored on read ───────────────────────────────
+//
+// Two fixes reached new runs only (93a0ea8): a bot wall ("Just a moment…",
+// "Vercel Security Checkpoint") or an error page is left unscored, and the
+// v2 scoring counts duplicate checks once. Stored runs kept both mistakes —
+// 8x8's whole SEO & GEO score was a Vercel checkpoint page (45), a Cloudflare
+// page scoring 15 held an Eventgroove site at 72 (SG-1). Every page keeps the
+// facts and checks that decide both, so they are applied when the page is
+// read, the way Agent Readiness is re-scored above: today's detector over the
+// stored title, word count and status, then today's calculateScores over the
+// stored checks (seoGeoChecks.rescoreStoredReport). A page without its checks
+// keeps its stored score.
+
+// The basis a re-scored run carries. It keeps "SEO & GEO audit v2", so a
+// re-scored row is never re-scored again.
+const SEO_GEO_V2_MARK = 'SEO & GEO audit v2';
+const SEO_GEO_RESCORED_BASIS = 'the SEO & GEO audit v2 scoring (duplicate checks counted once), '
+  + 're-applied to the checks stored with this run — the checks were not re-run, so a page audited '
+  + 'before v2 keeps its v1 checks; bot-protection walls and error pages are left out';
+const SEO_GEO_BLOCKED_BAND = 'Blocked — not measured';
+
+// A stored page's facts, projected small: the challenge detector's inputs
+// (status, A1 title, F1 word count) and what calculateScores reads of each check.
+const seoGeoFactsSql = (col) => `case when jsonb_typeof(${col}->'native'->'findings'->'checks') = 'array' then jsonb_build_object(
+    'status', ${col}->'native'->'findings'->'meta'->'http_status',
+    'intent', ${col}->'native'->'findings'->'meta'->'page_intent',
+    'blocked', ${col}->'blocked',
+    'checks', (select jsonb_agg(jsonb_build_object('id', c->'id', 'status', c->'status',
+                 'severity', c->'severity', 'category', c->'category',
+                 'value', case when c->>'id' in ('A1', 'F1', 'T3') then c->'value' end,
+                 'detail', case when c->>'id' = 'T3' then c->'detail' end))
+                 from jsonb_array_elements(${col}->'native'->'findings'->'checks') c)
+  ) end`;
+
+/**
+ * One stored page under today's rules, from its findings ({ checks, meta,
+ * scores? }). Returns { score, band, blocked, unscored, reason, scores,
+ * v1Checks, rescored }: a bot wall or an error page is unscored, anything
+ * else is re-scored from its checks. An unscored page stays as it is.
+ */
+function seoGeoPageRescore(stored, findings) {
+  const keep = { score: isScoredValue(stored) ? Number(stored) : (stored ?? null), rescored: false };
+  if (!isScoredValue(stored) || !findings || !Array.isArray(findings.checks) || !findings.checks.length) return keep;
+  const { challengeReason, pageFacts } = require('../../checks/challengePage');
+  const facts = pageFacts(findings);
+  const challenge = challengeReason(facts);
+  const status = Number(facts.status);
+  if (challenge || (Number.isFinite(status) && status >= 400)) {
+    const refused = [403, 429, 503].includes(status);
+    return {
+      score: null,
+      rescored: true,
+      unscored: true,
+      blocked: Boolean(challenge) || refused,
+      // The bands auditPageSeoGeo gives such a page now (allPagesRefused reads them).
+      band: challenge && !(status >= 400) ? SEO_GEO_BLOCKED_BAND : `HTTP ${status} — not scored`,
+      reason: refused
+        ? `${siteRefusedLine(status)} Not scored.`
+        : challenge
+          ? `${challenge} Not scored.`
+          : `The page answered HTTP ${status}, so there was no content to audit; not scored.`,
+    };
+  }
+  const re = require('../../checks/seoGeoChecks').rescoreStoredReport({
+    ...findings, scores: { ...(findings.scores || {}), overall: Number(stored) },
+  });
+  if (!re) return keep;
+  return { score: re.scores.overall, band: re.scores.band?.label || null, scores: re.scores, v1Checks: re.v1Checks, rescored: true };
+}
+
+/** The projected facts as the findings shape seoGeoPageRescore reads. */
+function seoGeoFindingsOf(facts) {
+  if (!facts || !Array.isArray(facts.checks)) return null;
+  return { checks: facts.checks, meta: { http_status: facts.status ?? null, page_intent: facts.intent ?? null } };
+}
+
+/** A SEO & GEO page row ({ score, band, payload? }) under today's rules, on read. */
+function rescoreSeoGeoPageRow(row, storedFacts = undefined) {
+  if (!row || row.module_key !== 'seo_geo') return row;
+  const findings = row.payload?.native?.findings
+    ? row.payload.native.findings
+    : seoGeoFindingsOf(storedFacts);
+  const r = seoGeoPageRescore(row.score, findings);
+  if (!r.rescored) return row;
+  const out = { ...row, score: r.score };
+  if (r.unscored) {
+    out.score_max = null;
+    out.band = r.band;
+    out.counts = countsFor([]);
+    out.findings = [];
+    if ('error' in row || row.payload) out.error = r.reason;
+    if (row.payload?.native) {
+      // The shape auditPageSeoGeo stores for a page it could not read.
+      out.payload = {
+        ...row.payload,
+        native: { findings: { ...row.payload.native.findings, checks: [] }, ai: null },
+        blocked: r.blocked ? r.reason : null,
+        unreadable: { httpStatus: Number(findings?.meta?.http_status) || null, reason: r.reason },
+        aiAnalysisPresent: false,
+        scores: {},
+        bandBlurb: null,
+      };
+    }
+    return out;
+  }
+  if (r.band) out.band = r.band;
+  out.v1Checks = r.v1Checks;
+  if (row.payload?.native?.findings) {
+    out.payload = {
+      ...row.payload,
+      native: { ...row.payload.native, findings: { ...row.payload.native.findings, scores: r.scores } },
+      scores: r.scores,
+      bandBlurb: r.scores.band?.blurb || row.payload.bandBlurb || null,
+    };
+  }
+  return out;
+}
+
+/** SEO & GEO page rows without payloads, re-scored from one small projection query. */
+async function rescoreSeoGeoPages(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const ids = list.filter((r) => r?.module_key === 'seo_geo' && isScoredValue(r.score)).map((r) => r.id);
+  if (!ids.length) return list;
+  let stored;
+  try {
+    stored = await db.rows(
+      `select id, ${seoGeoFactsSql('payload')} as "storedFacts"
+         from project_module_page_runs where id = any($1)`,
+      [ids],
+    );
+  } catch (error) {
+    console.error('[moduleEvidence.rescoreSeoGeoPages]', String(error.message).split('\n')[0]);
+    return list;
+  }
+  const byId = new Map((stored || []).map((r) => [r.id, r.storedFacts ?? null]));
+  return list.map((r) => (byId.has(r.id) ? rescoreSeoGeoPageRow(r, byId.get(r.id)) : r));
+}
+
+/** True for a SEO & GEO run scored before the v2 scoring and challenge detector. */
+function needsSeoGeoRescore(row) {
+  return Boolean(row) && row.module_key === 'seo_geo' && isScoredValue(row.score)
+    && !String(row.score_basis || '').includes(SEO_GEO_V2_MARK);
+}
+
+/**
+ * SEO & GEO run rows scored under today's rules, on read: each page as
+ * seoGeoPageRescore decides, then the run's mean, coverage line and counts
+ * over the pages still scored. A run whose every page was a wall or a refusal
+ * has no score and is `blocked`. Rows already on v2 and rows of other modules
+ * are returned as they are; on a read failure every row is.
+ */
+async function rescoreSeoGeoRuns(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const stale = list.filter(needsSeoGeoRescore);
+  if (!stale.length || !db.isDatabaseConfigured()) return list;
+  const ids = stale.map((r) => r.id).filter(Boolean);
+  if (!ids.length) return list;
+
+  let pageRows = [];
+  let parentRows = [];
+  try {
+    pageRows = await db.rows(
+      `select run_id, id, url, status, score, band, counts, findings,
+              ${seoGeoFactsSql('payload')} as "storedFacts"
+         from project_module_page_runs
+        where run_id = any($1) and module_key = 'seo_geo'
+        order by ordinal asc`,
+      [ids],
+    );
+    const withPages = new Set(pageRows.map((p) => p.run_id));
+    const single = ids.filter((id) => !withPages.has(id));
+    if (single.length) {
+      parentRows = await db.rows(
+        `select id, ${seoGeoFactsSql('payload')} as "storedFacts"
+           from project_module_runs where id = any($1)`,
+        [single],
+      );
+    }
+  } catch (error) {
+    if (!isMissingTable(error)) console.error('[moduleEvidence.rescoreSeoGeoRuns]', String(error.message).split('\n')[0]);
+    return list;
+  }
+
+  return list.map((row) => {
+    if (!needsSeoGeoRescore(row)) return row;
+    const pages = pageRows.filter((p) => p.run_id === row.id);
+
+    if (pages.length) {
+      let complete = true;
+      let changed = false;
+      let dropped = false;
+      const rescored = pages.map((p) => {
+        const r = seoGeoPageRescore(p.score, seoGeoFindingsOf(p.storedFacts));
+        if (isScoredValue(p.score) && !r.rescored) complete = false;
+        if (r.rescored && r.score !== Number(p.score)) changed = true;
+        if (r.unscored) dropped = true;
+        return {
+          id: p.id, url: p.url, status: p.status, score: r.score,
+          band: r.rescored ? r.band || p.band : p.band,
+          // A page left unscored brings no findings: they described the wall.
+          counts: r.unscored ? {} : p.counts,
+          findings: r.unscored ? [] : p.findings,
+          v1Checks: Boolean(r.v1Checks),
+        };
+      });
+      if (!changed && !dropped) {
+        return complete ? { ...row, score_basis: seoGeoRescoredBasis(row.score_basis, null) } : row;
+      }
+      const rollup = aggregatePages(rescored);
+      if (rollup.mean === null) {
+        return allPagesRefused(rescored) ? seoGeoBlockedRun(row, rescored) : row;
+      }
+      const out = { ...row, score: rollup.mean };
+      if (complete) out.score_basis = seoGeoRescoredBasis(row.score_basis, rollup);
+      if (dropped) {
+        out.counts = rollup.counts;
+        out.findings = rollup.findings.map(normalizeFinding);
+        if (typeof row.band === 'string' && /^\d+ (?:of \d+ )?pages? (?:audited|scored)$/.test(row.band.trim())) {
+          out.band = rollupBand(rollup);
+        }
+      }
+      if (Array.isArray(row.payload?.pages)) out.payload = withPageScores(row.payload, rescored);
+      return out;
+    }
+
+    // A single-page run: the report is on the run row itself.
+    const parent = parentRows.find((p) => p.id === row.id);
+    const r = seoGeoPageRescore(row.score, seoGeoFindingsOf(parent?.storedFacts));
+    if (!r.rescored) return row;
+    // The report on the row follows, so the page shows the card's number.
+    const report = row.payload?.native?.findings ? { payload: rescoreSeoGeoPageRow(row).payload } : {};
+    if (r.unscored) {
+      return r.blocked
+        ? { ...seoGeoBlockedRun(row, []), ...report }
+        : { ...row, score: null, score_max: null, score_basis: null, band: r.band, ...report };
+    }
+    return { ...row, score: r.score, score_basis: seoGeoRescoredBasis(row.score_basis, null), ...report };
+  });
+}
+
+/** The re-scored basis, keeping a "Mean of N page score(s)" sentence's page counts. */
+function seoGeoRescoredBasis(stored, rollup) {
+  if (!/^Mean of \d+ page score\(s\)/.test(String(stored || ''))) return SEO_GEO_RESCORED_BASIS;
+  if (rollup) return rollupBasis(rollup, SEO_GEO_RESCORED_BASIS);
+  const m = String(stored).match(/^Mean of (\d+) page score\(s\)(?: from [\s\S]*?)?((?:; \d+ pages? not scored[\s\S]*)?)$/);
+  return m ? `Mean of ${m[1]} page score(s) from ${SEO_GEO_RESCORED_BASIS}${m[2] || ''}` : SEO_GEO_RESCORED_BASIS;
+}
+
+/** A SEO & GEO run whose every page was a wall or a refusal: blocked, no score. */
+function seoGeoBlockedRun(row, rescored) {
+  return {
+    ...row,
+    score: null,
+    score_max: null,
+    score_basis: null,
+    band: SEO_GEO_BLOCKED_BAND,
+    blocked: true,
+    counts: countsFor([]),
+    findings: [],
+    cardNote: 'The site answered with a bot-protection wall or a refusal instead of its pages, so nothing was measured.',
+    ...(Array.isArray(row.payload?.pages) ? { payload: withPageScores(row.payload, rescored) } : {}),
+  };
+}
+
+/** Stored runs of either per-page module under today's rules (both re-scores). */
+async function rescoreStoredRuns(rows) {
+  return rescoreSeoGeoRuns(await rescoreAgentRuns(rows));
 }
 
 /** A per-page parent stored with no findings: older code closed Soteri's that way (UX-138). */
@@ -1566,6 +1958,15 @@ module.exports = {
   reconcilePageRun,
   rescoreAgentRuns,
   rescoreAgentPages,
+  rescoreSeoGeoRuns,
+  rescoreSeoGeoPages,
+  rescoreSeoGeoPageRow,
+  seoGeoPageRescore,
+  seoGeoFactsSql,
+  SEO_GEO_RESCORED_BASIS,
+  rescoreStoredRuns,
+  withNoQuestions,
+  NO_QUESTIONS_LINE,
   rescoreAgentPageRow,
   agentChecksSql,
   rescoreAgentPayload,

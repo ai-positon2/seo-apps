@@ -391,10 +391,14 @@ router.post('/:projectId/run', async (req, res) => {
     const started = runner.runOnce({ access, project, trigger: 'manual' });
 
     // Detached, like setup: a full run is minutes, and a request held open for
-    // that long is a request that times out somewhere in between.
-    started.catch((e) => {
-      console.error('[aiVisibilityLite.run]', e?.message || e);
-    });
+    // that long is a request that times out somewhere in between. Older
+    // answers never read for tone or recommendations are read after it — the
+    // run is the paid action, a page view is not (AV-8).
+    started
+      .then(() => backfillAfterRun(access.project))
+      .catch((e) => {
+        console.error('[aiVisibilityLite.run]', e?.message || e);
+      });
 
     const budget = await store.runBudget(access.project.id);
     res.status(202).json({ status: 'running', budget });
@@ -550,12 +554,12 @@ router.get('/:projectId/report', async (req, res) => {
     }
 
     // Answers not yet read for tone (sentiment) or for who they recommend
-    // (gaps, competitor suggestions) — runs from before either existed. Read
-    // in the background rather than in this request, and the page is told so
-    // it can re-read when they land.
-    const analysing = startBackfill({
-      projectId, captures: live.checked, brand: live.brand, answerTones: live.answerTones, answerBrands: live.answerBrands,
-    });
+    // (gaps, competitor suggestions) — runs from before either existed. A
+    // page view no longer starts that reading (AV-8): it was a paid model call
+    // on a GET that wrote run payloads and changed the next view's figures.
+    // The run starts it (backfillAfterRun); a read only says whether one is
+    // in progress so the page can re-read when it lands.
+    const analysing = backfillState(projectId);
 
     res.json({
       state: 'ok',
@@ -578,8 +582,9 @@ router.get('/:projectId/report', async (req, res) => {
 // Two per-answer readings are stored on runs — tone (describe.classifyTones,
 // for sentiment) and who the answer recommends (answerBrands.js, for gaps and
 // competitor suggestions). Runs from before either existed have none, and a
-// version bump makes older readings stale. Started by a report read, never by
-// a click: the report is where missing readings get noticed.
+// version bump makes older readings stale. Started after a manual run
+// finishes, never by a report read (AV-8): opening a page must not spend
+// money or move the figures it shows.
 //
 // One job per project at a time (a second read while it runs just reports it
 // running), and an answer tried once in this process is not retried — one the
@@ -613,6 +618,31 @@ async function saveByRun(items, save) {
   for (const [runId, list] of byRun) {
     // eslint-disable-next-line no-await-in-loop
     await save(runId, list);
+  }
+}
+
+/** Whether a backfill is running for this project — read-only, starts nothing. */
+function backfillState(projectId) {
+  return backfillJobs.get(projectId)?.state || { tones: false, brands: false };
+}
+
+/**
+ * After a run: rebuild the live report's inputs and read whatever older
+ * answers still lack a tone or a recommendation reading. Never throws.
+ */
+async function backfillAfterRun(projectRow) {
+  try {
+    const live = await buildLiveReport(projectRow, { budget: false });
+    if (!live?.built || live.profileStale) return;
+    startBackfill({
+      projectId: projectRow.id,
+      captures: live.checked,
+      brand: live.brand,
+      answerTones: live.answerTones,
+      answerBrands: live.answerBrands,
+    });
+  } catch (e) {
+    console.warn(`[aiVisibilityLite] project ${projectRow?.id}: backfill after run not started (${e.message})`);
   }
 }
 

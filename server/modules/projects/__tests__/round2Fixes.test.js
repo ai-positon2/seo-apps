@@ -41,15 +41,18 @@ test('a site that refused our requests leads the summary with how to unblock it'
 });
 
 test('no refusal anywhere leaves the verdict exactly as before', () => {
-  const modules = [card({ key: 'seo_geo', label: 'SEO & GEO', scored: true, score: 45, headline: '45/100' })];
+  const modules = [
+    card({ key: 'seo_geo', label: 'SEO & GEO', scored: true, score: 45, headline: '45/100' }),
+    card({ key: 'technical', label: 'Tech Audit', scored: true, score: 70, headline: '3 pages lose points to errors' }),
+  ];
   assert.equal(executive.siteBlocked(modules), null);
-  const totals = { actions: 2, criticalCosting: 2, bySeverity: { error: 2 }, pagesWithCostingErrors: 3 };
+  const totals = { actions: 2, criticalCosting: 2, bySeverity: { error: 2 }, pagesWithCostingErrors: 3, impact: { technical: { errorPoints: 9, errorPages: 3, scoredPages: 40 } } };
   const out = executive.buildExecutiveSummary({
-    overview: { modules, composite: { value: 45, scoredModules: 1 } },
+    overview: { modules, composite: { value: 58, scoredModules: 2 } },
     backlog: { totals, actions: [] },
   });
-  assert.equal(out.verdict.state, 'at_risk');
-  assert.deepEqual(out.verdict, executive.buildVerdict({ composite: 45, totals, everRun: true, areas: executive.buildAreas(modules) }));
+  assert.equal(out.verdict.state, 'action_needed');
+  assert.deepEqual(out.verdict, executive.buildVerdict({ composite: 58, totals, everRun: true, areas: executive.buildAreas(modules) }));
   // A module that has not run, or a card hidden from the dashboard, is not a refusal.
   assert.equal(executive.siteBlocked([card({ key: 'x', status: 'not_run', detail: moduleEvidence.siteRefusedLine(403) })]), null);
   assert.equal(executive.siteBlocked([card({ key: 'x', card: false, detail: moduleEvidence.siteRefusedLine(403) })]), null);
@@ -57,10 +60,15 @@ test('no refusal anywhere leaves the verdict exactly as before', () => {
 
 test('a refusal with no recorded status still says so, without a code', () => {
   const blocked = executive.siteBlocked([card({ key: 'technical', label: 'Tech Audit', headline: moduleEvidence.siteRefusedLine(null) })]);
-  assert.deepEqual(blocked, { status: null, modules: ['Tech Audit'] });
+  assert.deepEqual(blocked, { status: null, modules: ['Tech Audit'], keys: ['technical'] });
   const verdict = executive.buildVerdict({ totals: {}, everRun: true, blocked });
   assert.match(verdict.sentence, /^Our checks were blocked by the site\. Allow our crawler/);
 });
+
+// Two current quality scores, as buildAreas returns them, and a Tech error
+// size that is worth acting on.
+const AREAS = [{ key: 'seo_geo', label: 'SEO & GEO', score: 70 }, { key: 'technical', label: 'Tech Audit', score: 72 }];
+const SIZED = { technical: { errorPoints: 7, errorPages: 1, scoredPages: 10 } };
 
 test('costing still being worked out is said, not counted as critical (UX-054)', () => {
   const index = {
@@ -70,18 +78,18 @@ test('costing still being worked out is said, not counted as critical (UX-054)',
   const built = backlog.buildBacklog(index);
   assert.equal(built.totals.costingPending, true);
   assert.equal(built.totals.criticalCosting, 1);
-  const verdict = executive.buildVerdict({ composite: 70, totals: built.totals, everRun: true });
+  const verdict = executive.buildVerdict({ composite: 70, totals: built.totals, everRun: true, areas: AREAS });
   assert.equal(verdict.state, 'pending');
   assert.match(verdict.sentence, /still being worked out/);
-  // Not pending: the same backlog reads as before.
+  // Not pending: the same backlog is sized like any other.
   const ready = backlog.buildBacklog({ ...index, crawl: { internalPages: 10, healthPending: false } });
   assert.equal(ready.totals.costingPending, false);
-  assert.equal(executive.buildVerdict({ composite: 70, totals: ready.totals, everRun: true }).state, 'at_risk');
+  assert.equal(executive.buildVerdict({ composite: 70, totals: { ...ready.totals, impact: SIZED }, everRun: true, areas: AREAS }).state, 'action_needed');
 });
 
 test('the pending verdict and the pending Tech Audit card say the same reload time', () => {
   const verdict = executive.buildVerdict({
-    composite: 70, everRun: true, totals: { bySeverity: { error: 1 }, criticalCosting: 1, costingPending: true },
+    composite: 70, everRun: true, areas: AREAS, totals: { bySeverity: { error: 1 }, criticalCosting: 1, costingPending: true },
   });
   assert.ok(verdict.sentence.includes(overview.HEALTH_PENDING_RELOAD));
   assert.doesNotMatch(verdict.sentence, /a few minutes/);
@@ -100,17 +108,17 @@ test('costing known but its URL lists not ready: a verdict, never "pending", and
   const built = backlog.buildBacklog(index);
   assert.equal(built.totals.costingPending, false);
   assert.equal(built.totals.pagesWithCostingErrors, null);
-  const verdict = executive.buildVerdict({ composite: 70, totals: built.totals, everRun: true });
-  assert.equal(verdict.state, 'at_risk');
-  assert.match(verdict.sentence, /1 critical issue is lowering this site's scores right now\./);
-  assert.doesNotMatch(verdict.sentence, /audited page/);
+  const verdict = executive.buildVerdict({ composite: 70, totals: { ...built.totals, impact: SIZED }, everRun: true, areas: AREAS });
+  assert.equal(verdict.state, 'action_needed');
+  assert.match(verdict.sentence, /1 critical issue is listed\./);
+  assert.doesNotMatch(verdict.sentence, /listed across/);
   // Once the lists are in, the count is exactly as before.
   const ready = backlog.buildBacklog({
     crawl: { internalPages: 10, healthPending: false, costingPagesPending: false },
     items: [{ ...index.items[0], costingPages: ['https://x.test/a'] }],
   });
   assert.equal(ready.totals.pagesWithCostingErrors, 1);
-  assert.match(executive.buildVerdict({ composite: 70, totals: ready.totals, everRun: true }).sentence, /across 1 audited page/);
+  assert.match(executive.buildVerdict({ composite: 70, totals: { ...ready.totals, impact: SIZED }, everRun: true, areas: AREAS }).sentence, /listed across 1 audited page/);
 });
 
 test('the AI Visibility panel leaves out results measured for the previous site (UX-108)', async () => {

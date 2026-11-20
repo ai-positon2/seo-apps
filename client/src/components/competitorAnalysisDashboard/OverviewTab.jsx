@@ -1,13 +1,16 @@
 import { Card } from '../../ui/Card';
 import { Badge } from '../../ui/Badge';
 import { DataTable } from '../../ui/DataTable';
-import { fmtNum, domainLabel, computeClientStat, unlessFailed, brandedCountText, hasBrandedShare } from './utils';
+import {
+  fmtNum, domainLabel, computeClientStat, unlessFailed, brandedCountText, hasBrandedShare,
+  trafficOf, medianOf, sharePct, marketPositionSentence,
+} from './utils';
 import { KpiScorecard } from './charts/KpiScorecard';
 import { RankedBarChart } from './charts/RankedBarChart';
 import { ScoreCompare } from './charts/ScoreCompare';
 import { CompositionBar } from './charts/CompositionBar';
 import { CollapsibleTable } from './charts/CollapsibleTable';
-import { InfoDot, Legend, competitiveScoreSentence } from '../explain';
+import { InfoDot, Legend } from '../explain';
 import { compWorking } from '../chat/screenWorking';
 import { HIDE } from '../minimal/hide';
 
@@ -18,20 +21,14 @@ import { HIDE } from '../minimal/hide';
 // chain, or a firm against IBM, scored near 0 (13 of 18 clients scored 0–14),
 // and leads were hidden (Nike's 906% showed as 100). It is shown as what it is:
 // a share of the leader's traffic, uncapped, beside the median rival's, dated.
-const pctOf = (ratio) => {
-  const pct = ratio * 100;
-  return `${pct < 10 ? Math.round(pct * 10) / 10 : Math.round(pct).toLocaleString()}%`;
-};
+// The big number and the sentence under it share one rounding (sharePct,
+// CR-12), and "median" means the median rival everywhere on the tab (CR-13).
+const pctOf = sharePct;
 
 function MarketPositionCard({ trafficScore, ctx, domains = [], capturedAt = null }) {
   const has = Number.isFinite(trafficScore?.ratio);
-  const rivals = domains
-    .filter((d) => !d.isClient && Number(d.domainRank?.organicTraffic) > 0)
-    .map((d) => Number(d.domainRank.organicTraffic))
-    .sort((a, b) => a - b);
-  const median = rivals.length
-    ? (rivals.length % 2 ? rivals[(rivals.length - 1) / 2] : (rivals[rivals.length / 2 - 1] + rivals[rivals.length / 2]) / 2)
-    : null;
+  const rivals = domains.filter((d) => !d.isClient).map(trafficOf).filter((v) => v !== null);
+  const median = medianOf(rivals);
   const vsMedian = has && median ? trafficScore.clientTraffic / median : null;
   const date = capturedAt ? new Date(capturedAt) : null;
   return (
@@ -57,7 +54,7 @@ function MarketPositionCard({ trafficScore, ctx, domains = [], capturedAt = null
       </div>
       <div style={{ flex: '1 1 300px', display: 'flex', flexDirection: 'column', gap: 6 }}>
         <span style={{ fontSize: 14, lineHeight: 1.55, color: 'var(--text-2)' }}>
-          {competitiveScoreSentence(trafficScore)}
+          {marketPositionSentence(trafficScore)}
         </span>
         {vsMedian !== null && rivals.length > 1 && (
           <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
@@ -84,7 +81,8 @@ export default function OverviewTab({ snapshot }) {
   const hasAio = domains.some((d) => (d.aioKeywordCount || 0) > 0);
   // A figure whose Semrush call failed is unknown, not 0 (older snapshots
   // stored 0 there and named the failed call in fetchErrors).
-  const traffic = unlessFailed('domainRank', (d) => d.domainRank?.organicTraffic);
+  // 0 traffic is "no Semrush data" too (CR-5), not a figure to rank or draw.
+  const traffic = trafficOf;
   const authority = unlessFailed('backlinksOverview', (d) => d.authorityScore);
   const backlinks = unlessFailed('backlinksOverview', (d) => d.backlinks?.totalBacklinks);
   const refDomains = unlessFailed('backlinksOverview', (d) => d.backlinks?.referringDomains);
@@ -106,7 +104,7 @@ export default function OverviewTab({ snapshot }) {
       </span>
     ),
     organicKeywords: d.domainRank.organicKeywords,
-    organicTraffic: d.domainRank.organicTraffic,
+    organicTraffic: traffic(d),
     authorityScore: authority(d),
     totalBacklinks: backlinks(d),
     referringDomains: refDomains(d),
@@ -159,7 +157,7 @@ export default function OverviewTab({ snapshot }) {
       {/* Magnitude metrics — ranked bars, small multiples 2x2 */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 16 }}>
         <Card title={titled('Organic Traffic', 'c_traffic')} data-explain-box>
-          <RankedBarChart domains={domains} valueFn={traffic} />
+          <RankedBarChart domains={domains} valueFn={traffic} unknownText={() => 'No Semrush data'} />
         </Card>
         <Card title={titled('Organic Keywords', 'c_keywords')} data-explain-box>
           <RankedBarChart domains={domains} valueFn={(d) => d.domainRank.organicKeywords} />

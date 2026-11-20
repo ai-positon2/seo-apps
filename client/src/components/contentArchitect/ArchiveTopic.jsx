@@ -9,6 +9,7 @@
 import { useState } from 'react';
 import { Button, Modal } from '../../ui';
 import { ARCHIVE_CONFIRM_TEXT, ARCHIVE_DENIED_TOOLTIP } from '../../lib/archivedTopics';
+import { REASON_MAX, reasonInputStyle } from '../crawlScope/report/HideCheck';
 
 const quietButton = (disabled) => ({
   flexShrink: 0, whiteSpace: 'nowrap', cursor: disabled ? 'not-allowed' : 'pointer',
@@ -22,10 +23,13 @@ const quietButton = (disabled) => ({
  * @param {object}   props
  * @param {string}   props.name        the topic's name, for the confirm
  * @param {boolean}  props.canArchive  whether this reader may archive topics
- * @param {Function} props.onArchive   () => void, called once confirmed
+ * @param {Function} props.onArchive   (reason) => void, called once confirmed;
+ *                                     `reason` is the optional line typed, or null
  */
 export function ArchiveTopicButton({ name, canArchive, onArchive }) {
   const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState('');
+  const close = () => { setOpen(false); setReason(''); };
   // The row this sits on opens and closes on click and Enter/Space, and React
   // events bubble out of the dialog's portal too, so neither leaves here.
   const keep = (e) => e.stopPropagation();
@@ -49,13 +53,13 @@ export function ArchiveTopicButton({ name, canArchive, onArchive }) {
       </span>
       <Modal
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
         title={`Archive “${name}”?`}
         size="sm"
         footer={(
           <>
-            <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={() => { setOpen(false); onArchive?.(); }}>Archive topic</Button>
+            <Button variant="ghost" onClick={close}>Cancel</Button>
+            <Button variant="primary" onClick={() => { const why = reason.trim() || null; close(); onArchive?.(why); }}>Archive topic</Button>
           </>
         )}
       >
@@ -63,6 +67,19 @@ export function ArchiveTopicButton({ name, canArchive, onArchive }) {
         <p style={{ margin: '10px 0 0', fontSize: 12.5, color: 'var(--text-3)' }}>
           You can restore it at any time from Archived topics.
         </p>
+        {/* Optional and one line: why this client does not target the topic,
+            shown beside it in Archived topics (HS-11). */}
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 12, fontSize: 12, color: 'var(--text-2)' }}>
+          Reason (optional)
+          <input
+            type="text"
+            value={reason}
+            maxLength={REASON_MAX}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="e.g. Not a service this client sells"
+            style={reasonInputStyle}
+          />
+        </label>
       </Modal>
     </span>
   );

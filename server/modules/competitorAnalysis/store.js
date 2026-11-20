@@ -30,6 +30,16 @@ async function init() {}
 
 const stripScheme = (domain) => String(domain).replace(/^https?:\/\//, '').replace(/\/$/, '');
 
+// One site, however it was typed: no scheme, no www, no path, lower case. Two
+// entries with the same key are the same competitor (CR-1: Gentle Dental's list
+// held both aspendental.com and www.aspendental.com, so the Overview read the
+// page as comparing a different list from the one it measured).
+const hostKey = (domain) => String(domain || '').trim().toLowerCase()
+  .replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/:?#].*$/, '');
+// The same key in SQL, for a stored entry's domain.
+const HOST_KEY_SQL = (expr) => `regexp_replace(regexp_replace(regexp_replace(lower(trim(${expr})),
+  '^https?://', ''), '^www\\.', ''), '[/:?#].*$', '')`;
+
 // ── Clients ──────────────────────────────────────────────────────────────────
 
 async function getClients() {
@@ -103,7 +113,9 @@ async function addCompetitor(clientId, { domain, label }) {
   };
 
   // The cap is part of the UPDATE, so it is evaluated against the list as it is
-  // at the moment of the append rather than against a copy read earlier.
+  // at the moment of the append rather than against a copy read earlier. So is
+  // the duplicate check: a site already listed (with or without www) is not
+  // added a second time.
   const row = await db.maybeOne(
     `update competitor_analysis_clients
         set data = jsonb_set(
@@ -113,15 +125,21 @@ async function addCompetitor(clientId, { domain, label }) {
             updated_at = now()
       where id = $1
         and jsonb_array_length(coalesce(data->'competitors', '[]'::jsonb)) < $3
+        and not exists (
+          select 1 from jsonb_array_elements(coalesce(data->'competitors', '[]'::jsonb)) e
+           where ${HOST_KEY_SQL("e->>'domain'")} = $4)
     returning data`,
-    [clientId, db.json(competitor), MAX_COMPETITORS]
+    [clientId, db.json(competitor), MAX_COMPETITORS, hostKey(competitor.domain)]
   );
 
-  // No row means either no such client or a full list, and the two have
-  // different messages. Only asked when the append did not happen.
+  // No row means no such client, the site already listed, or a full list, and
+  // each has its own answer. Only asked when the append did not happen.
   if (!row) {
     const client = await getClient(clientId);
     if (!client) throw new Error('Client not found');
+    // Already there: that entry is the competitor, as if it had just been added.
+    const existing = (client.competitors || []).find((c) => hostKey(c.domain) === hostKey(competitor.domain));
+    if (existing) return existing;
     throw new Error(`Maximum of ${MAX_COMPETITORS} competitors per client`);
   }
   return competitor;
@@ -179,7 +197,7 @@ module.exports = {
   init,
   MAX_COMPETITORS,
   getClients, getClient, createClient, updateClient, deleteClient,
-  addCompetitor, removeCompetitor,
+  addCompetitor, removeCompetitor, hostKey,
   getSnapshot, saveSnapshot,
   getContentAnalysis, saveContentAnalysis,
 };

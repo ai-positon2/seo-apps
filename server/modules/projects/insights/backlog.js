@@ -89,8 +89,36 @@ function isManualCheck(item) {
     .test(text);
 }
 
+/**
+ * Where a crawl item sits, for ranking: 0 on scored pages (or not a crawl
+ * item), 1 site-wide or only on URLs we could not score (charged once, at
+ * most a few points), 2 costs nothing.
+ */
+function costTier(item) {
+  if (item.costsPoints === false) return 2;
+  if (item.reach === 'site' || item.reach === 'unscored') return 1;
+  return 0;
+}
+
+/** Off the scored pages: site-wide, or only on URLs we could not score (OV-4). */
+const offScoredPages = (item) => item.reach === 'site' || item.reach === 'unscored';
+
+/**
+ * An item's true page count when it names only a sample of its pages (a crawl
+ * rule, overview.findingRuleTotalsForRun), else 0: a floor for distinct-page
+ * totals, which a union of samples would understate.
+ */
+const unnamedCount = (item) => (Number.isFinite(item.pageCount)
+  && item.pageCount > (item.pages || []).length ? item.pageCount : 0);
+
 /** What it would take to fix, stated only where the evidence says it. */
 function effortHint(item) {
+  if (item.reach === 'site') return 'Site-wide · one change';
+  if (item.reach === 'unscored') {
+    return item.urlCount
+      ? `On ${item.urlCount} URL${item.urlCount === 1 ? '' : 's'} we could not score`
+      : 'On URLs we could not score';
+  }
   if (item.scope === 'template') {
     return item.pageCount
       ? `One template change covers ${item.pageCount} pages`
@@ -111,7 +139,11 @@ function effortHint(item) {
 function basisLine(item, crawledCount) {
   const parts = [];
 
-  if (item.scope === 'template') {
+  if (item.reach === 'site') {
+    parts.push('Site-wide, on no scored page');
+  } else if (item.reach === 'unscored') {
+    parts.push(`Only on URLs we could not score${item.urlCount ? ` (${item.urlCount})` : ''}`);
+  } else if (item.scope === 'template') {
     parts.push(crawledCount
       ? `Template-wide (${item.pageCount} of ${crawledCount} crawled pages)`
       : 'Template-wide');
@@ -120,7 +152,12 @@ function basisLine(item, crawledCount) {
       ? `${item.instanceCount} occurrence(s), pages not recorded`
       : 'Pages not recorded');
   } else if (item.pagesPartial) {
-    parts.push(`${item.pageCount} of ${item.instanceCount} affected pages named`);
+    // A crawl rule's list is a sample of its true page count; a Hub and Spoke
+    // finding's is what its capped detail string kept of its count.
+    const named = (item.pages || []).length;
+    parts.push(item.urlCount != null && item.pageCount > named
+      ? `${item.pageCount} pages, ${named} named`
+      : `${item.pageCount} of ${item.instanceCount} affected pages named`);
   } else {
     parts.push(`${item.pageCount} page${item.pageCount === 1 ? '' : 's'}`);
   }
@@ -141,8 +178,11 @@ function compare(a, b) {
   // an error page's own 4xx, "crawler rate-limited" — led the priorities of
   // most projects, above the warnings that were actually costing points.
   // Unknown (null) counts as costing, so a failed lookup hides nothing.
-  const costA = a.costsPoints === false ? 1 : 0;
-  const costB = b.costsPoints === false ? 1 : 0;
+  // Between the two: what costs points once for the site, off the scored
+  // pages — a 2-point list of off-page 4xx URLs led thoughtworks' priorities
+  // above page errors costing 40 points a page (OV-4).
+  const costA = costTier(a);
+  const costB = costTier(b);
   if (costA !== costB) return costA - costB;
 
   const sevA = severityRank(a.severity);
@@ -201,14 +241,20 @@ function applyExclusions(items, excluded, crawledCount) {
     }
 
     if (pages.length === item.pages.length) { kept.push(item); continue; }
-    if (!pages.length) { droppedItems += 1; continue; }
+    // A crawl rule names a sample of its pages: the excluded ones come off its
+    // true count, and the pages nobody named are still there.
+    const removed = item.pages.length - pages.length;
+    const unnamed = Number.isFinite(item.pageCount) ? Math.max(0, item.pageCount - item.pages.length) : 0;
+    const pageCount = pages.length + unnamed;
+    if (!pageCount) { droppedItems += 1; continue; }
 
     kept.push({
       ...item,
       pages,
-      pageCount: pages.length,
-      scope: scopeFor(pages.length, crawledCount),
-      excludedPageCount: item.pages.length - pages.length,
+      pageCount,
+      pagesPartial: Boolean(item.pagesPartial || pageCount > pages.length),
+      scope: scopeFor(pageCount, crawledCount),
+      excludedPageCount: removed,
     });
   }
 
@@ -235,8 +281,13 @@ function buildBacklog(index, { traffic = null, excludedKeys = null } = {}) {
     basisLine: basisLine(item, crawledCount),
   });
 
-  const actions = all.filter((i) => !isManualCheck(i)).map(decorate).sort(compare);
-  const needsReview = all.filter(isManualCheck).map(decorate).sort(compare);
+  // Our own limits (a blocked crawler, URLs that only refused us, a crawl
+  // budget) are not the client's work: listed apart, never ranked as a fix and
+  // never counted as critical (OV-4).
+  const notFixes = all.filter((i) => i.ourLimit === true).map(decorate).sort(compare);
+  const work = all.filter((i) => i.ourLimit !== true);
+  const actions = work.filter((i) => !isManualCheck(i)).map(decorate).sort(compare);
+  const needsReview = work.filter(isManualCheck).map(decorate).sort(compare);
 
   // Distinct pages named by at least one action — the honest answer to "how much
   // of the site needs work". Never a sum of per-item counts, because one page
@@ -245,10 +296,24 @@ function buildBacklog(index, { traffic = null, excludedKeys = null } = {}) {
   const pagesAffected = new Set(
     actions.flatMap((i) => i.pages).map((u) => canonicalKey(u)).filter(Boolean),
   );
+  // A crawl rule names a sample of its pages, so the union is a lower bound;
+  // no item's own true count can be more than the pages affected.
+  const pagesAffectedCount = Math.max(
+    pagesAffected.size,
+    ...actions.map(unnamedCount),
+  );
+
+  const sev = (i) => String(i.severity || '').toLowerCase();
+  // What lowers a score ON A SCORED PAGE: what the verdict and the issue box
+  // may call critical (errors) or important (warnings). Unknown costsPoints
+  // (null) counts, so a failed lookup does not hide a problem.
+  const costingOnPages = (i) => i.costsPoints !== false && !offScoredPages(i);
+  const criticalItems = actions.filter((i) => sev(i) === 'error' && costingOnPages(i));
 
   return {
     actions,
     needsReview,
+    notFixes,
     ranking: {
       trafficWeighted: Boolean(traffic),
       // The one sentence a reader needs before trusting the order.
@@ -288,20 +353,37 @@ function buildBacklog(index, { traffic = null, excludedKeys = null } = {}) {
         actions.filter((i) => String(i.severity).toLowerCase() === 'error')
           .flatMap((i) => i.pages).map((u) => canonicalKey(u)).filter(Boolean),
       ).size,
-      // The errors that lower a score — what the verdict may call "critical".
-      // A finding that costs nothing (an error page's own 4xx, our crawler being
-      // rate-limited, a page flag) is listed, never counted here. Unknown
-      // (costsPoints null) counts, so a failed lookup does not hide a problem.
-      criticalCosting: actions.filter((i) => String(i.severity).toLowerCase() === 'error' && i.costsPoints !== false).length,
+      // The errors that lower a score on a scored page — what the verdict may
+      // call "critical". A finding that costs nothing (an error page's own 4xx,
+      // a notice-graded rule, a page flag), one charged once off the scored
+      // pages, and our own limits are listed, never counted here.
+      criticalCosting: criticalItems.length,
+      // The same for warnings: the issue box's "important".
+      importantCosting: actions.filter((i) => sev(i) === 'warning' && costingOnPages(i)).length,
+      // Charged once for the site, on no scored page (site-wide, or only on URLs
+      // we could not score): "pages we could not score", never critical.
+      siteWide: actions.filter((i) => i.costsPoints !== false && offScoredPages(i)).length,
+      // Listed with no score impact at all.
+      listedNoImpact: actions.filter((i) => i.costsPoints === false).length,
+      // Our own limits, listed apart (notFixes).
+      notFixes: notFixes.length,
       // Their pages: only scored pages, so pages that refused our crawler are not
       // reported as pages losing visibility (thoughtworks read "7,850 pages").
       // Null while the crawl's URL lists are still being read (the costing
       // itself is known): falling back to every page a finding was on would
-      // count the pages that refused us again.
-      pagesWithCostingErrors: index?.crawl?.costingPagesPending ? null : new Set(
-        actions.filter((i) => String(i.severity).toLowerCase() === 'error' && i.costsPoints !== false)
-          .flatMap((i) => i.costingPages || i.pages).map((u) => canonicalKey(u)).filter(Boolean),
-      ).size,
+      // count the pages that refused us again. At least the largest single
+      // item's true count, as a crawl rule names only a sample.
+      pagesWithCostingErrors: index?.crawl?.costingPagesPending ? null : Math.max(
+        new Set(criticalItems.flatMap((i) => i.costingPages || i.pages).map((u) => canonicalKey(u)).filter(Boolean)).size,
+        ...criticalItems.map(unnamedCount),
+      ),
+      // How much the findings cost each quality module (findingIndex `impact`):
+      // Tech health points lost to page-level errors, SEO & GEO pages under a
+      // blocking cap, pages the site refused. The verdict is sized from these.
+      impact: index?.impact || null,
+      // The crawl the Tech items come from (a re-crawl in flight is not it).
+      crawlRunId: index?.crawl?.runId || null,
+      crawledAt: index?.crawl?.crawledAt || null,
       costingPagesPending: Boolean(index?.crawl?.costingPagesPending),
       // The crawl's costing was not ready within the dashboard's wait, so which
       // crawl errors cost points is unknown (all counted above, as unknown
@@ -310,7 +392,7 @@ function buildBacklog(index, { traffic = null, excludedKeys = null } = {}) {
       // Error findings listed that cost no points — named, so nothing is hidden.
       errorsNotCosting: actions.filter((i) => String(i.severity).toLowerCase() === 'error' && i.costsPoints === false).length,
       unattributed: actions.filter((i) => i.pageCount === null).length,
-      pagesAffected: pagesAffected.size,
+      pagesAffected: pagesAffectedCount,
       crawledPages: crawledCount,
       // A module whose run predates the latest crawl names pages from the
       // inventory it saw, which can include URLs the current crawl did not — the
@@ -328,8 +410,8 @@ function buildBacklog(index, { traffic = null, excludedKeys = null } = {}) {
             : '')
           + '.'
         : null,
-      pagesAffectedNote: crawledCount && pagesAffected.size > crawledCount
-        ? `${pagesAffected.size} pages are named across all findings, more than the `
+      pagesAffectedNote: crawledCount && pagesAffectedCount > crawledCount
+        ? `${pagesAffectedCount} pages are named across all findings, more than the `
           + `${crawledCount} in the latest crawl: at least one module ran against an `
           + 'earlier inventory of the site. Re-run it to bring the two together.'
         : null,
@@ -344,6 +426,7 @@ module.exports = {
   effortHint,
   basisLine,
   compare,
+  costTier,
   severityRank,
   priorityRank,
   SEVERITY_RANK,

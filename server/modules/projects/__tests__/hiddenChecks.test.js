@@ -255,8 +255,77 @@ test('the Tech Audit card drops hidden findings from its tallies, and says so', 
   const noted = overview.withHiddenChecks(card, [{ ruleId: 'page-4xx' }]);
   assert.match(noted.detail, /1 check hidden — excluded from this score/);
   assert.deepEqual(noted.hiddenChecks, ['page-4xx']);
+  // Without the counter-figure the visible note still says checks are hidden.
+  assert.equal(noted.adjustmentNote, '1 check hidden — excluded from this score');
   // Nothing hidden: the very same card.
   assert.equal(overview.withHiddenChecks(plain, []), plain);
+});
+
+test('the card states the score with the hidden checks counted (TA-3)', () => {
+  const overview = require('../overview');
+  const scored = { key: 'technical', scored: true, score: 82, detail: 'd' };
+  const two = [{ ruleId: 'broken-internal-links' }, { ruleId: 'page-4xx' }];
+  const card = overview.withHiddenChecks(scored, two, { scoreWithHidden: 71 });
+  assert.equal(card.adjustmentNote, '2 checks hidden (+11 points; 71 with them)');
+  assert.equal(card.scoreWithHidden, 71);
+  assert.match(card.detail, /2 checks hidden — excluded from this score/);
+  assert.equal(overview.withHiddenChecks(scored, two, { scoreWithHidden: 82 }).adjustmentNote, '2 checks hidden (no change to the score)');
+  assert.equal(overview.withHiddenChecks({ ...scored, score: 80 }, [{ ruleId: 'x' }], { scoreWithHidden: 81 }).adjustmentNote,
+    '1 check hidden (−1 point; 81 with them)');
+  // An unscored card has no counter-figure.
+  assert.equal(overview.withHiddenChecks({ ...scored, scored: false, score: null }, two, { scoreWithHidden: 71 }).scoreWithHidden, null);
+});
+
+test('the with-hidden figures are their own computation, with nothing excluded, cached apart', async () => {
+  const overview = require('../overview');
+  const statementParams = [];
+  await withStubbedDb({
+    maybeOne: async () => ({
+      status: 'completed', finished_at: 't', instances: 3, last_instance: 9, reviews: 0, reviewed_at: null,
+      hidden: ['page-4xx'],
+    }),
+    boundedRead: async (ms, fn) => fn({
+      maybeOne: async (sql, params) => {
+        statementParams.push(params[7]);
+        return {
+          html_pages: 2, html_found: 2, refused_pages: 0, error_pages: params[7].length ? 0 : 1, warning_pages: 0, notice_pages: 0,
+          error_loss: params[7].length ? 0 : 40, warning_loss: 0, notice_loss: 0, site_rules: [], costing: [],
+        };
+      },
+    }),
+  }, async () => {
+    const runId = 'with-hidden-run';
+    const without = await overview.crawlHealthAggregates(runId);
+    const withThem = await overview.crawlHealthAggregates(runId, { includeHidden: true });
+    assert.deepEqual(statementParams, [['page-4xx'], []]);
+    assert.equal(without.loss.error_pages, 0);
+    assert.equal(withThem.loss.error_pages, 1);
+    // Both cached, under their own keys.
+    await overview.crawlHealthAggregates(runId);
+    await overview.crawlHealthAggregates(runId, { includeHidden: true });
+    assert.equal(statementParams.length, 2);
+    const score = await overview.techScoreWithHidden({ id: runId, status: 'completed', summary: {} });
+    assert.equal(score, 80, '100 less 40 points on one of two pages');
+  });
+});
+
+test('a reason is stored only as a string; old entries without one stay readable', async () => {
+  const store = require('../store');
+  let entry = null;
+  await withStubbedDb({
+    isDatabaseConfigured: () => true,
+    maybeOne: async (sql, params) => {
+      entry = JSON.parse(params[3]);
+      return { settings: { hiddenChecks: [entry] } };
+    },
+  }, async () => {
+    await store.hideCheck({ access: access(), ruleId: 'page-4xx', reason: { not: 'a string' } });
+    assert.equal(entry.reason, null);
+    await store.hideCheck({ access: access(), ruleId: 'page-4xx', reason: '  403s are bot protection  ' });
+    assert.equal(entry.reason, '403s are bot protection');
+  });
+  const old = hidden.hiddenChecksOf({ hiddenChecks: [{ ruleId: 'page-4xx', hiddenBy: 'a', hiddenAt: 't' }] });
+  assert.equal(old[0].reason, null);
 });
 
 test('findingInstancesForRun leaves hidden rules out, read fresh past the cache', async () => {

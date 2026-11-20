@@ -14,6 +14,21 @@ export function scoreVerdict(score) {
 }
 
 /**
+ * The Overview verdict's headline, in the verdict's own words (OV-15).
+ *
+ * "At risk" belongs to the cards: a score under 60. The verdict is a different
+ * judgement (costing errors, a blocking cap, a quality module under 40), so it
+ * never borrows that word — an older server's at-risk verdict reads "Action
+ * needed", as the current one writes it.
+ */
+export const CARD_AT_RISK = 'At risk';
+export function verdictHeadline(verdict) {
+  const headline = verdict?.headline || '';
+  if (headline.trim().toLowerCase() === CARD_AT_RISK.toLowerCase()) return 'Action needed';
+  return headline;
+}
+
+/**
  * The colour a 0-100 score is drawn in, on the same bands as scoreVerdict.
  * Null when there is no score, so the caller draws a muted dash rather than a
  * red one.

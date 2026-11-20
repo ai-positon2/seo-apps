@@ -34,9 +34,10 @@ const HEADLINE_QUESTION = {
   tech: 'How is the site health score calculated?',
   seogeo: 'How is the SEO & GEO score calculated?',
   agent: 'How is the Agent Readiness score calculated?',
-  aivisLite: 'How is the AI Visibility score calculated?',
+  // A named rate and a market share, not 0–100 scores (D10a, CR-4).
+  aivisLite: 'How is the share of AI answers that name us worked out?',
   aivis: 'How is our AI visibility measured?',
-  comp: 'How is the competitive score calculated?',
+  comp: 'How is our market position worked out?',
   hub: 'How are the topic clusters worked out?',
 };
 
@@ -55,9 +56,10 @@ const DEFAULT_EXPERT_QUESTION = 'What’s changing in SEO and AI search that we 
 /** Questions a CMO is likely to ask first: three on this screen, one general. */
 export function starterQuestions(screen) {
   const general = EXPERT_QUESTION[screen] || DEFAULT_EXPERT_QUESTION;
+  // The Overview shows no overall score (OV-14), so no starter asks for one.
   if (screen === 'overview') {
     return [
-      'How is the overall score calculated?',
+      'Where do we stand overall, and why?',
       'What should we fix first?',
       'Which areas have not been measured yet?',
       general,

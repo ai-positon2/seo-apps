@@ -11,6 +11,8 @@
 // crawlHelpers.healthMetrics, so its per-rule cost (metrics.ruleLoss) comes
 // computed.
 
+import { standingOf } from '../aiVisibilityLite/standing.js';
+
 const MAX_RULES = 200;
 const BAND_KEY = { Errors: 'error', Warnings: 'warning', Notices: 'notice', 'Site-wide': 'site' };
 const TARGETS = [50, 60, 70, 75, 80, 85, 90, 95];
@@ -129,7 +131,10 @@ export function agentWorking(result) {
   return {
     site: result.site,
     cats: result.cats,
-    httpChecks: (result.checks || []).map((c) => ({ id: c.id, label: c.label, cat: c.cat, status: c.status })),
+    // olderRule: re-weighted from a stored report, not re-checked (AR-14).
+    httpChecks: (result.checks || []).map((c) => ({
+      id: c.id, label: c.label, cat: c.cat, status: c.status, ...(c.olderRule ? { olderRule: true } : {}),
+    })),
     onPageChecks: (result.onPageChecks || []).map((c) => ({
       id: c.id, label: c.label, cat: c.cat, status: c.status, maxScore: c.maxScore, score: c.score,
     })),
@@ -141,14 +146,30 @@ const metric = (m) => (m && typeof m === 'object' ? (m.value ?? null) : m ?? nul
 // reads as 0.32% as easily as 32%. Counts and scores stay numbers.
 const shown = (m) => (m && typeof m === 'object' ? (m.display ?? m.value ?? null) : m ?? null);
 
-/** AI Visibility (API-based): the score's four readings and what fed them. */
+/**
+ * AI Visibility (API-based): the named rate the screen leads with, its count
+ * and range, the qualifiers beside it, and what fed them. No 0–100 blend
+ * (D10a, AV-3): the chat was told "this report shows 70.3125" under a
+ * headline of 77%.
+ */
 export function aivisLiteWorking(report) {
   if (!report) return null;
+  const rate = report.headline?.namedRate || null;
+  const client = (report.brands || []).find((b) => b.isClient) || null;
+  const factor = (key) => (report.headline?.scoreBreakdown || []).find((f) => f.key === key && f.included) || null;
+  const standing = standingOf(report);
+  const interval = rate?.interval || null;
   return {
-    score: metric(report.headline?.score),
+    namedRate: rate && rate.value !== null && rate.value !== undefined ? shown(rate) : null,
+    named: client ? client.named ?? null : null,
     answersMeasured: report.meta?.answersMeasured ?? null,
+    range95: interval ? { low: Math.round(interval.low), high: Math.round(interval.high), margin: interval.margin } : null,
     competitorsTracked: Math.max(0, (report.brands || []).length - 1),
-    scoreBreakdown: report.headline?.scoreBreakdown || [],
+    // The qualifiers the screen prints beside the rate, as printed.
+    usualPositionWhenNamed: standing.comparable ? factor('rank')?.display ?? null : null,
+    howWarmlyDescribed: factor('perception') ? `${factor('perception').display}/100` : null,
+    citedRate: shown(report.headline?.citationRate),
+    standing: { verdict: standing.verdict, sentence: standing.sentence },
     brands: (report.brands || []).map((b) => ({
       name: b.name, you: Boolean(b.isClient), answersMeasured: b.answers, answersNamingIt: b.named,
       namedRate: shown(b.namedRate), shareOfMentions: shown(b.shareOfMentions), averageMentionPosition: metric(b.mentionRank),
@@ -192,15 +213,31 @@ export function aivisWorking({ kpis, meta, shareOfVoice }) {
   };
 }
 
-/** Competitor Research: every tracked domain's figures. */
+// 0 or missing traffic is "no Semrush data", never a figure (CR-4/CR-5).
+const trafficFigure = (d) => {
+  if ((d?.fetchErrors || []).includes('domainRank')) return null;
+  const v = d?.domainRank?.organicTraffic;
+  return v === null || v === undefined || !(Number(v) > 0) ? null : Number(v);
+};
+
+/**
+ * Competitor Research: every tracked domain's figures. The market position is
+ * context, not a grade: no capped 0–100 score is sent (CR-4).
+ */
 export function compWorking({ snapshot }) {
   if (!snapshot) return null;
+  const ts = snapshot.trafficScore || null;
   return {
-    trafficScore: snapshot.trafficScore || null,
+    marketPosition: ts ? {
+      ratio: n(ts.ratio),
+      strongestDomain: ts.strongestDomain || null,
+      clientTraffic: n(ts.clientTraffic),
+      strongestTraffic: n(ts.strongestTraffic),
+    } : null,
     domains: (snapshot.domains || []).map((d) => ({
       domain: d.domain,
       isClient: Boolean(d.isClient),
-      traffic: n(Number(d.domainRank?.organicTraffic)),
+      traffic: trafficFigure(d),
       keywords: n(Number(d.domainRank?.organicKeywords)),
       authority: n(Number(d.authorityScore)),
       backlinks: n(Number(d.backlinks?.totalBacklinks)),
@@ -208,10 +245,17 @@ export function compWorking({ snapshot }) {
   };
 }
 
+// The cluster-health method an analysis was scored with. Older analyses carry
+// no stamp: they were scored with the earlier method, and the server will not
+// split their health into the current method's parts (HS-04).
+const methodStamp = (a) => a?.methodVersion ?? a?.healthMethodVersion ?? a?.healthVersion
+  ?? a?.meta?.methodVersion ?? a?.stats?.methodVersion ?? null;
+
 /** Hub and Spoke: every cluster with the inputs its health is built from. */
-export function hubWorking({ clusters = [], pageById, archivedClusters = [] }) {
+export function hubWorking({ clusters = [], pageById, archivedClusters = [], analysis = null, methodVersion }) {
   const page = (id) => (pageById && id ? pageById.get(id) : null);
   return {
+    methodVersion: methodVersion ?? methodStamp(analysis),
     clusters: clusters.map((c) => {
       const memberIds = [...(c.hubPageId ? [c.hubPageId] : []), ...(c.spokeIds || [])];
       const members = memberIds.map(page).filter(Boolean);

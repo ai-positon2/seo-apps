@@ -164,6 +164,9 @@ async function buildInsightsCore({ access, traffic = null }) {
     backlog: {
       actions: backlog.actions,
       needsReview: backlog.needsReview,
+      // Our own limits (blocked crawler, refused URLs, crawl budget): listed,
+      // never fixes.
+      notFixes: backlog.notFixes,
       ranking: backlog.ranking,
       totals: backlog.totals,
     },

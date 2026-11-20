@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 
-import { scoreVerdict, scoreBandColor } from '../scoreVerdict.js';
+import { scoreVerdict, scoreBandColor, verdictHeadline } from '../scoreVerdict.js';
 
 test('the verdict follows the same bands as the score colour', () => {
   assert.deepStrictEqual(scoreVerdict(100), { label: 'Good', tone: 'accent' });
@@ -44,4 +44,14 @@ test('no score, no band colour', () => {
   assert.strictEqual(scoreBandColor(null), null);
   assert.strictEqual(scoreBandColor(undefined), null);
   assert.strictEqual(scoreBandColor(Number.NaN), null);
+});
+
+// OV-15: "At risk" is a card's word for a score under 60. The Overview verdict
+// is a different judgement and keeps its own words.
+test('the overview verdict never borrows the card word "At risk"', () => {
+  assert.strictEqual(verdictHeadline({ state: 'at_risk', headline: 'At risk' }), 'Action needed');
+  assert.strictEqual(verdictHeadline({ state: 'at_risk', headline: 'Action needed' }), 'Action needed');
+  assert.strictEqual(verdictHeadline({ state: 'healthy', headline: 'In good shape' }), 'In good shape');
+  assert.strictEqual(verdictHeadline(null), '');
+  assert.strictEqual(scoreVerdict(45).label, 'At risk');
 });

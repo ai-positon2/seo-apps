@@ -45,7 +45,9 @@ async function lastTwoRuns(projectId, moduleKey) {
  * "no findings", which would read as a clean page.
  */
 async function auditedPages(runId) {
-  const rows = await moduleEvidence.pageRunsForRun(runId);
+  // With their findings: without them every page read as clean and no fix or
+  // new finding was ever counted for SEO & GEO or Agent Readiness (OV-1).
+  const rows = await moduleEvidence.pageRunsForRun(runId, { withFindings: true });
   const audited = new Set();
   for (const row of rows) {
     if (row.status === 'failed') continue;
@@ -189,9 +191,30 @@ function scoreDelta(current, previous) {
 }
 
 /**
+ * The quality cards' own change chips (overview D7: Tech Audit re-scored with
+ * today's formula, the others against the previous run with the same scoring
+ * basis), so the trend line counts what the cards show (OV-7). `direction` is
+ * null where the card says the two are not comparable. A card whose score is
+ * read from a refusal or whose analysis is gone has no chip here.
+ */
+function cardChangesFrom(cards) {
+  const quality = new Set(overview.QUALITY_MODULES || []);
+  return (cards || [])
+    .filter((m) => m.card !== false && quality.has(m.key) && m.change
+      && m.scored && m.blocked !== true && !m.needsRerun)
+    .map((m) => ({
+      moduleKey: m.key,
+      moduleLabel: m.label,
+      direction: m.change.direction || null,
+      delta: Number.isFinite(m.change.delta) ? m.change.delta : null,
+      note: m.change.note || null,
+    }));
+}
+
+/**
  * @param {object} input
  * @param {object} input.access
- * @returns {Promise<object>} { modules, crawl, generatedAt }
+ * @returns {Promise<object>} { modules, crawl, cardChanges, generatedAt }
  */
 async function buildChanges({ access }) {
   if (!db.isDatabaseConfigured()) {
@@ -200,6 +223,15 @@ async function buildChanges({ access }) {
 
   const projectId = access.project.id;
   const modules = [];
+  // The Overview's own build (usually just made, so reused): its cards carry
+  // the change chips the trend line is built from. Without it the trend falls
+  // back to the stored-score comparison below.
+  const cardsWork = typeof overview.buildOverview === 'function'
+    ? overview.buildOverview({ access, reuse: true }).catch((error) => {
+      console.error('[insights.changes.cards]', error.message);
+      return null;
+    })
+    : Promise.resolve(null);
 
   for (const module of overview.MODULES) {
     if (module.key === 'technical') continue;
@@ -326,11 +358,15 @@ async function buildChanges({ access }) {
     };
   }
 
-  return { modules, crawl, generatedAt: new Date().toISOString() };
+  const built = await cardsWork;
+  const cardChanges = built && Array.isArray(built.modules) ? cardChangesFrom(built.modules) : null;
+
+  return { modules, crawl, cardChanges, generatedAt: new Date().toISOString() };
 }
 
 module.exports = {
   buildChanges,
+  cardChangesFrom,
   perPageDelta,
   runLevelDelta,
   hubSpokeComparability,

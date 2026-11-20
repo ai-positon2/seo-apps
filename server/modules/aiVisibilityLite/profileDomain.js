@@ -23,9 +23,8 @@ function hostOf(value) {
 
 /**
  * The name a host is registered under, without its ending: "nike" for
- * nike.com, nike.in and www.nike.co.uk. A profile built from a country site of
- * the same brand (Nike's came from nike.in) is the same business, not a stale
- * one; the market mismatch is a separate problem.
+ * nike.com, nike.in and www.nike.co.uk. No longer enough to call two hosts the
+ * same site (see sameSite); kept for callers that only need the brand stem.
  */
 function siteName(host) {
   const parts = String(host || '').split('.').filter(Boolean);
@@ -37,11 +36,18 @@ function siteName(host) {
   return compound ? parts[parts.length - 3] : second;
 }
 
-/** The same site: equal hosts, a subdomain, or the same name on another ending. */
+/**
+ * The same site: equal hosts (www ignored) or one a subdomain of the other.
+ *
+ * The same name on another ending used to count too, and it hid the wrong
+ * market (AV-13): Nike's profile followed the geo-redirect to nike.in, so a US
+ * project was asked 9 of 10 questions about India and ranked against US
+ * retailers no Indian answer names. A country site is another market, so a
+ * profile built from it is out of date for the project, like Soteri's.
+ */
 function sameSite(a, b) {
   if (!a || !b) return false;
-  if (a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`)) return true;
-  return siteName(a) === siteName(b);
+  return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 }
 
 /**
@@ -63,4 +69,4 @@ function profileDomain(profile) {
   return (profile?.sourceUrls || []).map(hostOf).find(Boolean) || null;
 }
 
-module.exports = { hostOf, siteName, profileMatchesDomain, profileDomain };
+module.exports = { hostOf, siteName, sameSite, profileMatchesDomain, profileDomain };

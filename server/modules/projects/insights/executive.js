@@ -76,13 +76,33 @@ const PERCENT_KEYS = new Set(['competitor', 'ai_visibility_lite', 'ai_visibility
 /** The dashboard's own cards: a module hidden from the grid is not part of the audit. */
 const onDashboard = (modules) => modules.filter((m) => m.card !== false);
 
+// The site-quality modules the verdict is about (overview QUALITY_MODULES),
+// equally weighted. Competitor Research and AI Visibility are context.
+const QUALITY_KEYS = ['technical', 'seo_geo', 'agent_readiness', 'hub_spoke'];
+
+// Plan section 2: "Action needed" only when errors cost a meaningful amount.
+const ACTION_TECH_POINTS = 5;      // points of Tech health lost to page-level errors
+const ACTION_CAP_SHARE = 0.3;      // share of audited SEO & GEO pages under a blocking cap
+const ACTION_MODULE_FLOOR = 40;    // any quality module below this
+// Older than this, every score describes a previous engagement: not enough
+// evidence to say anything about the site today.
+const EVIDENCE_EXPIRES_MS = 60 * 24 * 60 * 60 * 1000;
+
+/**
+ * Whether a card's score counts: not read from the site's refusal (`blocked`)
+ * and not a card whose analysis is gone ("Re-run needed", OV-12).
+ */
+const countsAsScore = (m, excluded) => m.scored && Number.isFinite(m.score)
+  && m.blocked !== true && !m.needsRerun && !(excluded && excluded.has(m.key));
+
 /**
  * Every module that scored out of 100, weakest first — the reader's "where are
- * we weakest" in the module's own numbers, nothing recomputed.
+ * we weakest" in the module's own numbers, nothing recomputed. `excluded` are
+ * module keys whose score describes a refusal, not the site (siteBlocked).
  */
-function buildAreas(modules) {
+function buildAreas(modules, excluded = null) {
   return onDashboard(modules)
-    .filter((m) => !PERCENT_KEYS.has(m.key) && !m.metric && m.scored && Number.isFinite(m.score))
+    .filter((m) => !PERCENT_KEYS.has(m.key) && !m.metric && countsAsScore(m, excluded))
     .map((m) => {
       const score = Math.round(m.score);
       return {
@@ -90,6 +110,7 @@ function buildAreas(modules) {
         label: m.label,
         score,
         band: score >= HEALTHY_AT ? 'good' : score >= WATCH_AT ? 'fair' : 'poor',
+        updatedAt: m.updatedAt || null,
       };
     })
     .sort((a, b) => a.score - b.score);
@@ -111,11 +132,10 @@ function buildMarket(modules) {
 const pendingReload = () => require('../overview').HEALTH_PENDING_RELOAD;
 
 /** " Agent Readiness is the weakest area, at 22/100." — or nothing. */
-// Agent Readiness measures how future-ready a site is for AI agents: low scores
-// are expected while the protocols are new, so it is never "the weakest area"
-// to raise — it was a top-three priority on 15 of 19 projects.
-const NOT_A_WEAKEST_AREA = new Set(['agent_readiness']);
-const weakestArea = (areas) => areas.find((a) => !NOT_A_WEAKEST_AREA.has(a.key)) || null;
+// Agent Readiness is a quality module at equal weight in the average, so it can
+// be the weakest area like any other (OV-11): Centered Health read "Worth
+// attention" with no module named when it was Agent Readiness alone at 44.
+const weakestArea = (areas) => areas[0] || null;
 
 function weakestClause(areas) {
   const weakest = weakestArea(areas);
@@ -128,23 +148,59 @@ function weakestClause(areas) {
 const REFUSED_LINE = /The site refused our requests(?: \(HTTP (\d{3})\))?/;
 
 /**
- * Whether the site blocked our checks, as the dashboard's own cards report it
- * (UX-036): `{ status, modules }` — the HTTP code when one was recorded, and
- * the modules that said so — or null when no card reports a refusal.
+ * Whether the site blocked our checks (UX-036, OV-8): `{ status, modules, keys }`
+ * — the HTTP code when one was recorded, and the modules (labels and keys)
+ * that could not read the site — or null when nothing was refused.
+ *
+ * Decided from data first: a card marked `blocked`, a page audit whose every
+ * page the site refused (findingIndex `impact`), a crawl that found its
+ * crawler blocked and scored nothing. The cards' refusal sentence is only the
+ * fallback, for runs stored before those facts were recorded.
  */
-function siteBlocked(modules) {
+function siteBlocked(modules, impact = null) {
   const hits = [];
+  const keys = [];
   let status = null;
   for (const m of onDashboard(modules || [])) {
     if (m.status === 'not_run' || m.status === 'running') continue;
-    const text = [m.headline, m.detail, m.error, m.note].filter((v) => typeof v === 'string').join(' \n ');
-    const match = REFUSED_LINE.exec(text);
-    if (!match) continue;
+    const facts = impact?.[m.key] || null;
+    let refused = m.blocked === true;
+    let code = Number(m.blockedStatus || m.refusedStatus) || null;
+    if (!refused && facts && facts.refusedPages > 0 && !facts.auditedPages) {
+      refused = true;
+      code = code || Number(facts.refusedStatus) || null;
+    }
+    if (!refused && m.key === 'technical' && facts?.crawlBlocked && !m.scored) refused = true;
+    if (!refused) {
+      const text = [m.headline, m.detail, m.error, m.note].filter((v) => typeof v === 'string').join(' \n ');
+      const match = REFUSED_LINE.exec(text);
+      if (match) {
+        refused = true;
+        code = code || (match[1] ? Number(match[1]) : null);
+      }
+    }
+    if (!refused) continue;
     hits.push(m.label || m.key);
-    if (!status && match[1]) status = Number(match[1]);
+    keys.push(m.key);
+    if (!status && code) status = code;
   }
-  return hits.length ? { status, modules: hits } : null;
+  return hits.length ? { status, modules: hits, keys } : null;
 }
+
+/** Whole days since `iso`, or null. */
+function daysSince(iso) {
+  const ms = msSince(iso);
+  return ms === null ? null : Math.floor(ms / (24 * 60 * 60 * 1000));
+}
+
+/** "9 Oct" */
+function shortDay(iso) {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return null;
+  return `${d.getUTCDate()} ${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getUTCMonth()]}`;
+}
+
+const pct = (part, whole) => (whole ? Math.round((part / whole) * 100) : null);
 
 function lastEvidenceAt(modules) {
   const times = modules
@@ -155,15 +211,38 @@ function lastEvidenceAt(modules) {
 
 // ── 1. The verdict ───────────────────────────────────────────────────────────
 //
-// Four states, in the order a reader needs them settled. The order matters more
-// than the thresholds: an ERROR outranks a good composite, because a composite
-// is a mean and a mean hides a broken thing. A site scoring 84 with eleven pages
-// returning 5xx is not "healthy", and a summary that said so would be worse than
-// no summary.
-function buildVerdict({ composite, totals, everRun, areas = [], blocked = null }) {
-  // The site refused our requests (UX-036): every figure below describes an
+// Derived in the order a reader needs it settled (scoring plan, section 2):
+//
+//   1. Blocked              the site refused us, so nothing below describes it.
+//   2. Not enough evidence  fewer than two quality modules scored, or every
+//                           score is older than 60 days.
+//   3. Action needed        only when errors cost a meaningful amount: at least
+//                           5 points of Tech health from page-level errors, a
+//                           blocking cap on 30% or more of the SEO & GEO pages
+//                           audited, or a quality module under 40.
+//   4. Otherwise the band of the average of the current quality scores: 80 and
+//      above "In good shape", 60–79 "Worth attention", under 60 "Below where it
+//      should be".
+//
+// The sentence states the size ("errors cost 12 points across 6% of audited
+// pages") and names the module that set the band. A single costing error used
+// to make a site "Action needed" whatever it weighed: 17 of 21 projects read
+// it, Tech 94 and Tech 26 alike, and none read "In good shape" (OV-5).
+//
+// `areas` are the quality scores that count (buildAreas, blocked modules out);
+// `totals.impact` the sizes findingIndex measured. `techInFlight` is set while
+// a re-crawl runs: the fix list and the error sizes are from the crawl before.
+function buildVerdict({ composite, totals, everRun, areas = [], blocked = null, techInFlight = false }) {
+  const impact = totals?.impact || {};
+  const quality = areas.filter((a) => QUALITY_KEYS.includes(a.key));
+  const measured = quality.length;
+
+  // The site refused our requests (UX-036): when that takes out the crawl, or
+  // leaves fewer than two quality modules, every figure below describes an
   // error page, not the site, so the one thing worth saying is how to unblock.
-  if (blocked) {
+  const wholeSite = blocked && (!Array.isArray(blocked.keys)
+    || blocked.keys.includes('technical') || measured < 2);
+  if (wholeSite) {
     return {
       state: 'blocked',
       headline: 'Our checks were blocked',
@@ -172,7 +251,7 @@ function buildVerdict({ composite, totals, everRun, areas = [], blocked = null }
         + (blocked.modules?.length
           ? ` ${blocked.modules.join(', ')} could not read the site, so ${blocked.modules.length === 1 ? 'its results describe' : 'their results describe'} the refusal, not the site.`
           : ''),
-      basis: 'A module or the site crawl reported that the site refused our requests.',
+      basis: 'The site crawl or a page audit recorded that the site refused our requests.',
     };
   }
 
@@ -186,99 +265,179 @@ function buildVerdict({ composite, totals, everRun, areas = [], blocked = null }
     };
   }
 
-  // "Critical" = an error that lowers a score. Counting every error-severity
-  // finding made 17 of 19 projects "at risk" over findings that cost nothing —
-  // an error page's own 4xx, a site-wide setting, our own crawler being
-  // rate-limited — and thoughtworks read "costing search visibility across
-  // 7,850 pages", mostly pages that refused the crawler.
+  // Said with every verdict below, in the sentence itself.
+  const ages = quality.map((a) => daysSince(a.updatedAt)).filter((d) => d !== null);
+  const oldest = ages.length ? Math.max(...ages) : null;
+  const qualifiers = [];
+  if (blocked?.modules?.length) {
+    qualifiers.push(`${blocked.modules.join(', ')} could not read the site`
+      + `${blocked.status ? ` (HTTP ${blocked.status})` : ''}, so ${blocked.modules.length === 1 ? 'it is' : 'they are'} left out.`);
+  }
+  if (techInFlight) {
+    const day = shortDay(totals?.crawledAt);
+    qualifiers.push(`Tech Audit is re-crawling, so this uses the crawl${day ? ` of ${day}` : ' before it'}.`);
+  }
+  if (measured < QUALITY_KEYS.length) qualifiers.push(`${measured} of ${QUALITY_KEYS.length} areas measured.`);
+  if (oldest !== null && oldest * 24 * 60 * 60 * 1000 > STALE_AFTER_MS) {
+    const newest = Math.min(...ages);
+    qualifiers.push(newest === oldest
+      ? `Scores are ${oldest} days old.`
+      : `Scores are ${newest}–${oldest} days old.`);
+  }
+  const tail = qualifiers.length ? ` ${qualifiers.join(' ')}` : '';
+  const facts = { areasMeasured: measured, areasTotal: QUALITY_KEYS.length, oldestScoreDays: oldest };
+
+  if (measured < 2 || (ages.length === measured && ages.every((d) => d * 24 * 60 * 60 * 1000 > EVIDENCE_EXPIRES_MS))) {
+    const expired = measured >= 2;
+    return {
+      state: 'not_enough_evidence',
+      headline: 'Not enough evidence yet',
+      sentence: expired
+        ? `Every score is over 60 days old, so none of them says how the site stands today. Re-run the audit.${tail}`
+        : `${measured === 1 ? 'Only one area has' : 'No area has'} a score, which is too little to judge the site on. `
+          + `Run the other audits and this fills in.${tail}`,
+      basis: 'A verdict needs at least two current quality scores (Tech Audit, SEO & GEO, Agent Readiness, Hub & Spoke).',
+      ...facts,
+    };
+  }
+
   const errors = Number.isFinite(totals?.criticalCosting) ? totals.criticalCosting : (totals?.bySeverity?.error || 0);
-  const listedOnly = totals?.errorsNotCosting || 0;
   const warnings = totals?.bySeverity?.warning || 0;
-  const score = Number.isFinite(composite) ? composite : null;
+  const listedOnly = (totals?.errorsNotCosting || 0);
   const listedNote = listedOnly
     ? ` ${plural(listedOnly, 'other error-level finding is', 'other error-level findings are')} listed but `
       + `${listedOnly === 1 ? 'does' : 'do'} not affect any score.`
     : '';
 
   // Which of the crawl's errors lower the score was not worked out within the
-  // dashboard's wait (a very large crawl, UX-054). Counting them all as
-  // critical would overstate it, calling none would understate it: say that.
-  if (errors && totals?.costingPending) {
+  // dashboard's wait (a very large crawl, UX-054). Sizing them as nothing
+  // would understate it: say that.
+  const tech = impact.technical || null;
+  const techCounts = quality.some((a) => a.key === 'technical') || techInFlight;
+  if (errors && totals?.costingPending && techCounts && !Number.isFinite(tech?.errorPoints)) {
     return {
       state: 'pending',
       headline: 'Still being worked out',
       sentence: 'This crawl is large, so which of its error-level findings lower the site’s scores is '
         + `still being worked out. ${pendingReload()}`
-        + weakestClause(areas),
+        + weakestClause(quality) + tail,
       basis: 'The site crawl’s health figures were not ready within the dashboard’s wait.',
+      ...facts,
     };
   }
 
-  if (errors) {
-    // While the crawl's URL lists are still being read the page count is
-    // unknown (null): the sentence leaves it out rather than fall back to every
-    // page an error was found on.
-    const pages = Number.isFinite(totals?.pagesWithCostingErrors) ? totals.pagesWithCostingErrors
-      : (totals?.costingPagesPending ? 0 : (totals?.pagesWithErrors || 0));
+  // What makes it "Action needed", each with its size.
+  const reasons = [];
+  const setBy = [];
+  if (techCounts && Number.isFinite(tech?.errorPoints) && tech.errorPoints >= ACTION_TECH_POINTS) {
+    const share = pct(tech.errorPages, tech.scoredPages);
+    reasons.push(`Errors cost ${Math.round(tech.errorPoints)} points of Tech Audit health`
+      + (share !== null ? ` across ${share < 1 && tech.errorPages ? 'under 1' : share}% of audited pages `
+        + `(${plural(tech.errorPages || 0, 'page', 'pages')} of ${(tech.scoredPages || 0).toLocaleString('en-US')})` : ''));
+    setBy.push('technical');
+  }
+  const seo = impact.seo_geo || null;
+  if (quality.some((a) => a.key === 'seo_geo') && seo?.auditedPages > 0 && Number.isFinite(seo.cappedPages)
+    && seo.cappedPages / seo.auditedPages >= ACTION_CAP_SHARE) {
+    reasons.push(`a blocking problem (noindex, no title or H1, thin content…) caps ${pct(seo.cappedPages, seo.auditedPages)}% `
+      + `of the SEO & GEO pages audited (${seo.cappedPages} of ${seo.auditedPages})`);
+    setBy.push('seo_geo');
+  }
+  for (const a of quality.filter((x) => x.score < ACTION_MODULE_FLOOR)) {
+    reasons.push(`${a.label} scores ${a.score}/100`);
+    if (!setBy.includes(a.key)) setBy.push(a.key);
+  }
+
+  if (reasons.length) {
+    const pages = Number.isFinite(totals?.pagesWithCostingErrors) ? totals.pagesWithCostingErrors : null;
+    const first = reasons[0].charAt(0).toUpperCase() + reasons[0].slice(1);
+    const list = reasons.length === 1 ? first
+      : `${[first, ...reasons.slice(1, -1)].join('; ')} and ${reasons[reasons.length - 1]}`;
     return {
-      state: 'at_risk',
+      state: 'action_needed',
       headline: 'Action needed',
-      // The composite is not quoted: it is a mean, the dashboard no longer
-      // shows it, and the weakest module says more than an average does.
-      sentence: `${plural(errors, 'critical issue is', 'critical issues are')} lowering this site's scores `
-        + 'right now'
-        + (pages ? `, across ${plural(pages, 'audited page', 'audited pages')}` : '')
-        + '.'
-        + weakestClause(areas)
-        + listedNote,
-      basis: 'Error-level findings that lower a module\u2019s score (for Tech Audit, those counted in site health), '
-        + 'from stored runs. Pages that refused the crawler are not counted.',
+      // The same counts as the issue box (buildIssues): costing errors on
+      // scored pages.
+      sentence: `${list}.`
+        + (errors
+          ? ` ${plural(errors, 'critical issue is', 'critical issues are')} listed`
+            + (pages ? ` across ${plural(pages, 'audited page', 'audited pages')}` : '')
+            + '.'
+          : '')
+        + listedNote
+        + tail,
+      setBy,
+      basis: `Action needed when page-level errors cost at least ${ACTION_TECH_POINTS} points of Tech Audit health, `
+        + `a blocking problem caps ${Math.round(ACTION_CAP_SHARE * 100)}% or more of the SEO & GEO pages audited, `
+        + `or a quality module scores under ${ACTION_MODULE_FLOOR}. Pages that refused the crawler, `
+        + 'site-wide charges and our own limits are not counted.',
+      ...facts,
     };
   }
 
-  if (score !== null && score >= HEALTHY_AT) {
+  // The band of the average of the quality scores that count (the server's
+  // composite when no areas were passed, for a caller from before).
+  const mean = measured
+    ? Math.round(quality.reduce((s, a) => s + a.score, 0) / measured)
+    : (Number.isFinite(composite) ? composite : null);
+  const weakest = weakestArea(quality);
+  const named = weakest ? ` ${weakest.label} sets the band, at ${weakest.score}/100.` : '';
+  const smallErrors = errors && Number.isFinite(tech?.errorPoints)
+    ? ` Errors cost ${tech.errorPoints < 1 ? 'under 1 point' : plural(Math.round(tech.errorPoints), 'point', 'points')} of Tech Audit health.`
+    : '';
+
+  if (mean >= HEALTHY_AT) {
     return {
       state: 'healthy',
       headline: 'In good shape',
-      sentence: 'Nothing found is serious enough to be lowering the site\u2019s scores.'
+      sentence: `The quality scores average ${mean}/100, and nothing found costs enough to hold the site back.`
+        + smallErrors
         + listedNote
         + (warnings
           ? ` ${plural(warnings, 'improvement is', 'improvements are')} worth making when there is capacity.`
-          : ''),
-      basis: 'No error-severity finding in any stored run; composite is the mean of the modules that scored.',
+          : '')
+        + tail,
+      setBy: weakest ? [weakest.key] : [],
+      basis: 'Average of the current quality scores 80 or above, with no error costing a meaningful amount.',
+      average: mean,
+      ...facts,
     };
   }
 
-  if (score !== null && score < WATCH_AT) {
+  if (mean < WATCH_AT) {
     return {
       state: 'needs_attention',
+      band: 'poor',
       headline: 'Below where it should be',
       // The overall figure is the site-quality modules only (overview
-      // buildComposite), so "below par" is about the site itself. It used to
-      // include Competitor and AI Visibility, and Centered Health (Tech 84,
-      // SEO & GEO 89) was told cleaner competitors would out-rank it.
-      sentence: 'Nothing is broken outright, but the site\u2019s own quality scores average below 60, '
+      // buildComposite), so "below par" is about the site itself.
+      sentence: `Nothing is broken outright, but the quality scores average ${mean}/100, `
         + 'so pages with cleaner foundations can out-rank it on equal content.'
-        + weakestClause(areas)
+        + named
+        + smallErrors
         + listedNote
-        + (warnings ? ` ${plural(warnings, 'issue', 'issues')} to work through.` : ''),
-      basis: 'Average of the site-quality modules below 60, with no error that lowers a score.',
+        + tail,
+      setBy: weakest ? [weakest.key] : [],
+      basis: 'Average of the current quality scores below 60, with no error costing a meaningful amount.',
+      average: mean,
+      ...facts,
     };
   }
 
-  // Scored in the middle band, or not scored at all but with findings stored.
   return {
     state: 'needs_attention',
+    band: 'fair',
     headline: 'Worth attention',
-    sentence: score === null
-      ? `${plural(totals?.actions || 0, 'issue is', 'issues are')} open. No module has produced a `
-        + 'score yet, so there is no overall number to put against them.'
-      : `No critical issues, but ${plural(warnings || totals?.actions || 0, 'issue is', 'issues are')} `
-        + 'holding the site back.'
-        + weakestClause(areas),
-    basis: score === null
-      ? 'Findings are stored, but no module has produced a score.'
-      : 'Composite between 60 and 80, with no error-severity finding.',
+    sentence: `The quality scores average ${mean}/100: nothing costs enough to need action now, `
+      + `but ${plural(warnings || totals?.actions || 0, 'issue is', 'issues are')} holding the site back.`
+      + named
+      + smallErrors
+      + listedNote
+      + tail,
+    setBy: weakest ? [weakest.key] : [],
+    basis: 'Average of the current quality scores between 60 and 80, with no error costing a meaningful amount.',
+    average: mean,
+    ...facts,
   };
 }
 
@@ -408,16 +567,49 @@ function buildPriorities(actions = [], areas = []) {
 // ── The issue mix ────────────────────────────────────────────────────────────
 //
 // The counts the verdict is built from, as figures rather than a sentence, so
-// the summary can show how much is critical at a glance.
+// the summary can show how much is critical at a glance. The same counts as the
+// sentence (OV-6): "critical" is an error that costs points on a scored page,
+// and its pages are scored pages. The box used to count every error item (a
+// free Hub & Spoke orphan flag included) and every URL any of them named,
+// pages that refused the crawler too: thoughtworks read 7,850 beside 9.
+//
+// critical + important + minor + listedNoImpact = every listed action.
 function buildIssues(totals) {
   const by = totals?.bySeverity || {};
+  // A backlog from before these counts existed: severity counts, as before.
+  if (!Number.isFinite(totals?.criticalCosting) || !Number.isFinite(totals?.importantCosting)) {
+    return {
+      critical: by.error || 0,
+      important: by.warning || 0,
+      minor: (by.notice || 0) + (by.info || 0),
+      listedNoImpact: 0,
+      siteWide: 0,
+      pagesWithCritical: totals?.pagesWithErrors || 0,
+      scoredPages: null,
+      crawledPages: totals?.crawledPages || null,
+      templateWide: totals?.templateWide || 0,
+    };
+  }
+  const critical = totals.criticalCosting;
+  const important = totals.importantCosting;
+  const listedNoImpact = totals.listedNoImpact || 0;
   return {
-    critical: by.error || 0,
-    important: by.warning || 0,
-    minor: (by.notice || 0) + (by.info || 0),
-    pagesWithCritical: totals?.pagesWithErrors || 0,
-    crawledPages: totals?.crawledPages || null,
-    templateWide: totals?.templateWide || 0,
+    // Errors that cost points on a scored page.
+    critical,
+    // Warnings that cost points on a scored page.
+    important,
+    // Everything else that costs points: notices from the page audits, and
+    // problems charged once for the site, on no scored page (`siteWide`).
+    minor: Math.max(0, (totals.actions || 0) - critical - important - listedNoImpact),
+    // Listed, no score impact.
+    listedNoImpact,
+    siteWide: totals.siteWide || 0,
+    // Scored pages with a critical issue; null while still being worked out.
+    pagesWithCritical: Number.isFinite(totals.pagesWithCostingErrors) ? totals.pagesWithCostingErrors : null,
+    // The pages the Tech score is the average of: what pagesWithCritical is out of.
+    scoredPages: Number.isFinite(totals.impact?.technical?.scoredPages) ? totals.impact.technical.scoredPages : null,
+    crawledPages: totals.crawledPages || null,
+    templateWide: totals.templateWide || 0,
   };
 }
 
@@ -430,7 +622,7 @@ function buildIssues(totals) {
 //
 // A summary that does not say what it missed is how a dashboard tells somebody
 // their site is clean when nobody checked.
-function buildConfidence({ modules: all, totals, lastAt }) {
+function buildConfidence({ modules: all, totals, lastAt, blocked = null, techInFlight = false }) {
   // A module hidden from the dashboard (the scraped AI Visibility) is not part of
   // this audit, so "6 of 7, X has not run" would report a gap nobody can see.
   const modules = onDashboard(all);
@@ -440,7 +632,14 @@ function buildConfidence({ modules: all, totals, lastAt }) {
   // out of date): it ran, but nothing it holds describes this one, so it does
   // not count as covered (UX-108).
   const offProfile = modules.filter((m) => m.status !== 'not_run' && m.profileStale);
-  const covered = modules.length - neverRun.length - offProfile.length;
+  // Refused by the site, or an analysis no longer stored ("Re-run needed"):
+  // ran, and describes nothing about the site (OV-8, OV-12). 8x8 read "Based on
+  // 6 of 6 audits across 1 crawled page" with two scores read off HTTP 429s.
+  const blockedKeys = new Set(blocked?.keys || []);
+  const refused = modules.filter((m) => blockedKeys.has(m.key));
+  const rerun = modules.filter((m) => m.needsRerun && !blockedKeys.has(m.key));
+  const notCovered = new Set([...neverRun, ...failed, ...offProfile, ...refused, ...rerun].map((m) => m.key));
+  const covered = modules.filter((m) => !notCovered.has(m.key)).length;
   const crawledPages = totals?.crawledPages || null;
   // Judged per scored module, not on the newest evidence: one fresh run (even a
   // failed one) hid that everything else was old — SoundHound's scores were all
@@ -463,6 +662,40 @@ function buildConfidence({ modules: all, totals, lastAt }) {
   }
   if (failed.length) {
     caveats.push(`${failed.map((m) => m.label).join(', ')} failed on the last attempt.`);
+  }
+  if (refused.length) {
+    caveats.push(
+      `${refused.map((m) => m.label).join(', ')} could not read the site`
+      + `${blocked?.status ? ` (HTTP ${blocked.status})` : ''}, so ${refused.length === 1 ? 'its score is' : 'their scores are'} `
+      + 'left out of the verdict and the priorities.',
+    );
+  }
+  if (rerun.length) {
+    const quality = modules.filter((m) => QUALITY_KEYS.includes(m.key));
+    const scoredQuality = quality.filter((m) => countsAsScore(m, blockedKeys)).length;
+    caveats.push(
+      `${rerun.map((m) => m.label).join(', ')} ${rerun.length === 1 ? 'needs' : 'need'} a re-run (the last analysis is no `
+      + `longer stored), so the overall view covers ${scoredQuality} of ${quality.length || QUALITY_KEYS.length} areas.`,
+    );
+  }
+  if (techInFlight) {
+    const day = totals?.crawledAt ? shortDay(totals.crawledAt) : null;
+    caveats.push(
+      `Tech Audit is re-crawling; the verdict and the priorities use the crawl${day ? ` of ${day}` : ' before it'} `
+      + 'until it finishes.',
+    );
+  }
+  if (totals?.notFixes) {
+    caveats.push(
+      `${plural(totals.notFixes, 'finding is', 'findings are')} our own limit — the crawler blocked or rate-limited, `
+      + 'URLs that only refused us, or the crawl budget — so listed apart, not as fixes.',
+    );
+  }
+  if (totals?.siteWide) {
+    caveats.push(
+      `${plural(totals.siteWide, 'issue is', 'issues are')} site-wide or only on URLs we could not score; `
+      + 'each is charged once in Tech Audit and none counts as critical.',
+    );
   }
   for (const m of offProfile) {
     caveats.push(
@@ -507,6 +740,8 @@ function buildConfidence({ modules: all, totals, lastAt }) {
     modulesTotal: modules.length,
     notRun: neverRun.map((m) => ({ key: m.key, label: m.label })),
     failed: failed.map((m) => ({ key: m.key, label: m.label })),
+    blocked: refused.map((m) => ({ key: m.key, label: m.label })),
+    needsRerun: rerun.map((m) => ({ key: m.key, label: m.label })),
     crawledPages,
     lastEvidenceAt: lastAt,
     stale,
@@ -532,10 +767,23 @@ function buildConfidence({ modules: all, totals, lastAt }) {
 // every module's last two runs and was measured at 2.4s of a 3.7s response,
 // which is why it was taken off the dashboard's path in the first place. The
 // summary renders without it and it fills in when it lands.
-function summariseTrend(changes) {
-  const compared = (changes?.modules || []).filter((m) => m.state === 'compared');
+// The score movement comes from the cards' own change chips when changes.js
+// supplies them (`cardChanges`, Tech Audit included): the same like-for-like
+// rules the cards apply, so the line can no longer say "Improving" beside a
+// Hub & Spoke chip of ▼28 or count a "Not comparable" method change as a fall
+// (OV-7). Fixes and new findings are counted for the site-quality modules
+// only — a Competitor keyword or an AI Visibility answer is not a site issue —
+// and not for a module whose chip says its two runs are not comparable.
+const CONTEXT_KEYS = new Set(['competitor', 'ai_visibility_lite', 'ai_visibility']);
 
-  if (!compared.length) {
+function summariseTrend(changes) {
+  const chips = Array.isArray(changes?.cardChanges) ? changes.cardChanges : null;
+  const notComparable = new Set((chips || []).filter((c) => !c.direction).map((c) => c.moduleKey));
+  const compared = (changes?.modules || []).filter((m) => m.state === 'compared'
+    && !CONTEXT_KEYS.has(m.moduleKey) && !notComparable.has(m.moduleKey));
+  const chipMoves = (chips || []).filter((c) => ['up', 'down', 'same'].includes(c.direction));
+
+  if (!compared.length && !chipMoves.length) {
     const firstRun = (changes?.modules || []).some((m) => m.state === 'first_run');
     return {
       state: firstRun ? 'first_run' : 'not_comparable',
@@ -555,11 +803,20 @@ function summariseTrend(changes) {
   // count of directions, not as an average of deltas: the six scores are on six
   // different scales (the dashboard's own caption says so), so a mean of their
   // movements would be a number about nothing.
-  const moves = compared.map((m) => m.score).filter((s) => s && s.delta !== null);
+  const moves = chips
+    ? chipMoves.map((c) => ({ delta: c.direction === 'up' ? Math.max(1, c.delta || 1) : c.direction === 'down' ? Math.min(-1, c.delta || -1) : 0 }))
+    : compared.map((m) => m.score).filter((s) => s && s.delta !== null);
   const up = moves.filter((s) => s.delta > 0);
   const down = moves.filter((s) => s.delta < 0);
 
   const direction = (() => {
+    // With the cards' chips, their direction leads: the line must not
+    // contradict the arrows beside it. Findings break a tie.
+    if (chips) {
+      if (down.length > up.length) return 'worse';
+      if (up.length > down.length) return 'better';
+      if (up.length && down.length) return 'flat';
+    }
     if (appeared > fixed) return 'worse';
     if (fixed > appeared) return 'better';
     if (down.length > up.length) return 'worse';
@@ -589,14 +846,17 @@ function summariseTrend(changes) {
     appeared,
     scoresUp: up.length,
     scoresDown: down.length,
-    modulesCompared: compared.length,
+    modulesCompared: chips ? chipMoves.length : compared.length,
     sentence: `${parts.join('; ')}.`,
     // The caveat travels with the number, as it does in changes.js itself.
     caveat: notRechecked
       ? `${plural(notRechecked, 'page', 'pages')} audited last time were not audited this time, `
         + 'so nothing is claimed about them either way.'
       : null,
-    basis: 'Compared page by page over the pages audited in both runs.',
+    basis: chips
+      ? 'Score movement as each card shows it (like for like; a method or page-set change is not compared). '
+        + 'Fixes counted page by page over the pages audited in both runs, site-quality modules only.'
+      : 'Compared page by page over the pages audited in both runs.',
   };
 }
 
@@ -623,12 +883,20 @@ function buildExecutiveSummary({ overview, backlog }) {
   // Hub and Spoke reports findings and has no rubric, so a project audited only
   // by it has evidence and no score — and calling that "not audited yet" would
   // be wrong in the direction that loses trust fastest.
-  const everRun = modules.some((m) => m.status !== 'not_run');
+  const everRun = modules.some((m) => m.status !== 'not_run' && m.status !== 'needs_setup');
   const lastAt = lastEvidenceAt(modules);
-  const areas = buildAreas(modules);
+  // Refused modules leave the average, "Needs work" and the priorities (OV-8).
+  const blocked = siteBlocked(modules, totals?.impact || null);
+  const blockedKeys = new Set(blocked?.keys || []);
+  const areas = buildAreas(modules, blockedKeys);
+  // A re-crawl in flight: the Tech card has no score, and the fix list and the
+  // error sizes come from the crawl before it (OV-9).
+  const techInFlight = modules.some((m) => m.key === 'technical' && m.status === 'running')
+    && Boolean(totals?.crawledAt);
+  const fixable = actions.filter((a) => !blockedKeys.has(a.moduleKey));
 
   return {
-    verdict: buildVerdict({ composite, totals, everRun, areas, blocked: siteBlocked(modules) }),
+    verdict: buildVerdict({ composite, totals, everRun, areas, blocked, techInFlight }),
     issues: buildIssues(totals),
     areas,
     market: buildMarket(modules),
@@ -649,8 +917,8 @@ function buildExecutiveSummary({ overview, backlog }) {
           + 'Each is on its own scale, so this is a summary, not a measurement of its own.',
     },
     leverage: buildLeverage(totals),
-    priorities: buildPriorities(actions, areas),
-    confidence: buildConfidence({ modules, totals, lastAt }),
+    priorities: buildPriorities(fixable, areas),
+    confidence: buildConfidence({ modules, totals, lastAt, blocked, techInFlight }),
     generatedAt: new Date().toISOString(),
   };
 }
@@ -670,4 +938,8 @@ module.exports = {
   WATCH_AT,
   STALE_AFTER_MS,
   TOP_N,
+  QUALITY_KEYS,
+  ACTION_TECH_POINTS,
+  ACTION_CAP_SHARE,
+  ACTION_MODULE_FLOOR,
 };

@@ -209,6 +209,42 @@ const H = 'https://health.invalid';
       }
     });
 
+    await test('TA-1: stored Cloudflare email-protection findings cost nothing on read', async () => {
+      // A crawl stored before the crawler skipped /cdn-cgi/l/email-protection:
+      // every page with an email link carries "broken internal links" to it,
+      // and the address itself a 4xx page.
+      const cf = await newRun();
+      const EMAIL = `${H}/cdn-cgi/l/email-protection#a1b2c3`;
+      for (const p of ['x', 'y']) {
+        await addResult(cf.id, `${H}/${p}`, 'text/html');
+        await addFinding(cf.id, { ruleId: 'broken-internal-links', severity: 'error', scope: 'page', url: `${H}/${p}`, targetUrl: EMAIL });
+      }
+      await addFinding(cf.id, { ruleId: 'page-4xx', severity: 'error', scope: 'page', url: `${H}/cdn-cgi/l/email-protection` });
+      // A real broken link on the same page still counts.
+      await addFinding(cf.id, { ruleId: 'broken-internal-links', severity: 'error', scope: 'page', url: `${H}/y`, targetUrl: `${H}/gone` });
+      const counts = await overview.healthAffectedPages(cf.id);
+      assert.equal(counts.error, 1, 'only /y, for its real broken link');
+      assert.equal(counts.lossTotals.error, 40);
+      assert.deepEqual(counts.siteRules, [], 'the 4xx on the address is not an off-page charge either');
+      assert.equal(overview.siteHealth({ summary: { counts: {} } }, 2, [], counts).score, 80);
+      const costing = await overview.costingRulePages(cf.id, { urls: true, waitMs: null });
+      assert.deepEqual([...costing.get('broken-internal-links').pages], [`${H}/y`]);
+    });
+
+    await test('TA-5: the HTML pages found, refusals included and files left out', async () => {
+      const found = await newRun();
+      await addResult(found.id, `${H}/`, 'text/html');
+      await addResult(found.id, `${H}/logo.png`, 'image/png');
+      await addResult(found.id, `${H}/app.js`, 'application/javascript');
+      await addResult(found.id, `${H}/walled`, 'text/html', 'Internal', { crawlRefused: true });
+      await addResult(found.id, `${H}/past-budget`, 'text/html', 'Internal', { probe: true });
+      await addFinding(found.id, { severity: 'warning', scope: 'page', url: `${H}/` });
+      const agg = await overview.crawlHealthAggregates(found.id);
+      assert.equal(agg.htmlPages, 1);
+      assert.equal(agg.htmlFound, 2);
+      assert.equal(agg.refusedPages, 1);
+    });
+
     await test('a run with no stored instances returns null so the caller can fall back', async () => {
       const empty = await newRun();
       assert.equal(await overview.healthAffectedPages(empty.id), null);

@@ -44,7 +44,13 @@ export function overviewExplainCtx({ composite, modules = [], insights }) {
   // "Has this module produced anything for this client", which is not the same
   // question as "did it score" — Hub and Spoke reports findings and has no
   // rubric, and counting it as uncovered would be wrong.
-  const neverRun = modules.filter((m) => m.status === 'not_run');
+  //
+  // Counted over the cards the screen shows (card !== false), as the page
+  // does: the scraped AI Visibility module stays in `modules` without a card,
+  // and counting it made the chat say "7 of 7 audits" beside a screen of 6
+  // (OV-14).
+  const carded = modules.filter((m) => m.card !== false);
+  const neverRun = carded.filter((m) => m.status === 'not_run');
 
   return {
     modules,
@@ -54,6 +60,6 @@ export function overviewExplainCtx({ composite, modules = [], insights }) {
     cardPages,
     pagesCrawled: cardPages === null ? storedPages : cardPages,
     neverRun,
-    coverage: { covered: modules.length - neverRun.length, total: modules.length },
+    coverage: { covered: carded.length - neverRun.length, total: carded.length },
   };
 }

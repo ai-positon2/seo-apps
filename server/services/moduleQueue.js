@@ -30,6 +30,7 @@
 // database from its own current value.
 
 const db = require('./db');
+const codeVersion = require('./codeVersion');
 
 // How long a run may go without stamping a heartbeat before it is presumed
 // dead. Generous, because an AI Visibility capture can legitimately take 110
@@ -69,6 +70,18 @@ function warnMissingSchemaOnce(op, error) {
   console.warn(`[moduleQueue.${op}] Queue columns are missing — apply `
     + `supabase/migrations/0019_module_run_queue.sql. Nothing will be claimed until then. `
     + `(${error.message})`);
+}
+
+// Said when it starts and then every ten minutes: the claim loop polls every
+// few seconds, and the reason does not change between polls.
+const VERSION_WARN_EVERY_MS = 10 * 60 * 1000;
+let lastVersionWarn = { reason: null, at: 0 };
+function warnVersionRefusal(workerId, reason) {
+  const now = Date.now();
+  if (lastVersionWarn.reason === reason && now - lastVersionWarn.at < VERSION_WARN_EVERY_MS) return;
+  lastVersionWarn = { reason, at: now };
+  console.warn(`[moduleQueue.claimNext] ${workerId || 'this worker'} is not claiming jobs: ${reason}. `
+    + 'Deploy the expected build here, or stop this process.');
 }
 
 /**
@@ -122,6 +135,13 @@ async function enqueue({
  */
 async function claimNext({ workerId, moduleKeys = null } = {}) {
   if (!db.isDatabaseConfigured()) return null;
+  // A build other than the one the web tier expects does not take work: an
+  // old worker kept scoring new runs with retired rules for two weeks (SG-2).
+  const version = codeVersion.claimCheck();
+  if (!version.ok) {
+    warnVersionRefusal(workerId, version.reason);
+    return null;
+  }
   const nowIso = new Date().toISOString();
 
   // `scheduled_for` in the future is not yet eligible; NULL means "as soon as
