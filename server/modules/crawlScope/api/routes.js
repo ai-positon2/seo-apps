@@ -62,6 +62,8 @@ const { signalOnClose, isAborted } = require("../../../services/db");
 const catalog = require("../issue-catalog.json");
 const { getPageSpeedForAllDomains } = require("../../../services/pageSpeedCA");
 const { refreshPageSpeedFindings } = require("../run/pagespeed-findings");
+const aiFixes = require("../aiFixes");
+const catalogById = new Map((Array.isArray(catalog) ? catalog : Object.values(catalog)).map((c) => [c.id, c]));
 
 const router = express.Router();
 
@@ -355,6 +357,93 @@ router.get(
   }),
 );
 
+// ---- priority (beside the review decision) ----
+//
+// PATCH { findingIds: [...], priority: true|false }: marks findings as a
+// priority for the team, or clears the mark. Like a review decision, only for
+// findings this run produced.
+router.patch(
+  "/runs/:id/priorities",
+  asyncRoute(async (req, res) => {
+    const run = await repo.getRunForViewer(req.db, req.params.id, req.crawlViewer);
+    if (!run) return res.status(404).json({ error: "Run not found." });
+    const ids = Array.isArray(req.body?.findingIds)
+      ? [...new Set(req.body.findingIds.map((v) => String(v || "")))].filter(Boolean)
+      : [];
+    if (!ids.length) throw new ValidationError("No findings to mark.");
+    if (ids.length > 5_000) throw new ValidationError("Too many findings in one request.");
+    if (typeof req.body?.priority !== "boolean") throw new ValidationError("priority must be true or false.");
+    let known = await repo.findRunFindingRules(req.db, run.id, ids);
+    if (!known.size && Array.isArray(run.summary?.findings)) {
+      known = new Map(run.summary.findings.map((f) => [f.id, f.ruleId]));
+    }
+    const unknown = ids.find((findingId) => !known.has(findingId));
+    if (unknown) throw new ValidationError(`Unknown finding for this run: ${unknown}`);
+    const marked = await repo.saveFindingPriorities(req.db, run.id, ids, req.body.priority);
+    if (!marked) return res.status(409).json({ error: "This crawl has no stored pages to keep the mark on." });
+    res.json({ saved: ids.length, priority: req.body.priority });
+  }),
+);
+
+// ---- suggested fixes (on request) ----
+//
+// POST { findingIds: [...] } (up to aiFixes.MAX_BATCH): writes the fix itself
+// for each finding of a rule that takes one — the alt text for that image, the
+// title for that page — and stores it on the page's result row, so it is there
+// the next time anyone opens the report. Each batch is a few model calls, so it
+// runs only when someone asks, and one batch per run at a time.
+const aiFixRuns = new Set();
+router.post(
+  "/runs/:id/ai-fixes",
+  asyncRoute(async (req, res) => {
+    const run = await repo.getRunForViewer(req.db, req.params.id, req.crawlViewer);
+    if (!run) return res.status(404).json({ error: "Run not found." });
+    const ids = Array.isArray(req.body?.findingIds)
+      ? [...new Set(req.body.findingIds.map(String))].slice(0, aiFixes.MAX_BATCH)
+      : [];
+    if (!ids.length) return res.status(400).json({ error: "findingIds is required." });
+    if (aiFixRuns.has(run.id)) {
+      return res.status(409).json({ error: "Suggestions are already being written for this crawl. Try again in a moment." });
+    }
+    aiFixRuns.add(run.id);
+    try {
+      const wanted = new Set(ids);
+      const findings = (await loadRunFindings(req.db, run)).filter((f) => wanted.has(String(f.id)));
+      const supported = findings.filter((f) => aiFixes.supportsRule(f.ruleId));
+      if (!supported.length) {
+        return res.status(400).json({ error: "None of these findings could be found in this crawl." });
+      }
+      const urls = [...new Set(supported.map((f) => f.url))];
+      const storedPages = await repo.listResultContext(req.db, run.id, urls).catch(() => new Map());
+      // A broken link or image's fix looks for the working file it meant
+      // among this crawl's own URLs.
+      const needsTargets = supported.some((f) => f.targetUrl && aiFixes.kindOf(f.ruleId) === "general");
+      const workingUrls = needsTargets
+        ? await repo.listWorkingUrls(req.db, run.id).catch(() => [])
+        : [];
+      const { fixes, errors } = await aiFixes.suggestFixes(supported, {
+        storedPages, workingUrls, catalog: catalogById,
+      });
+      const byPage = new Map();
+      for (const f of supported) {
+        if (!fixes[f.id]) continue;
+        if (!byPage.has(f.url)) byPage.set(f.url, {});
+        byPage.get(f.url)[f.id] = fixes[f.id];
+      }
+      for (const [url, pageFixes] of byPage) {
+        try {
+          await repo.saveAiFixes(req.db, run.id, url, pageFixes);
+        } catch (err) {
+          console.error(`[crawl ${run.id}] suggested fixes not stored for ${url}:`, err.message);
+        }
+      }
+      res.json({ fixes, errors });
+    } finally {
+      aiFixRuns.delete(run.id);
+    }
+  }),
+);
+
 // ---- issue review ----
 //
 // The findings themselves live in crawl_run_finding_instances (migration
@@ -382,12 +471,15 @@ async function loadRunFindings(db, run, meta = null, signal = null) {
   return Array.isArray(run.summary?.findings) ? run.summary.findings : [];
 }
 
-function mergeReviews(findings, reviewRows) {
+function mergeReviews(findings, reviewRows, fixes = null, priorities = null) {
   const byId = new Map(reviewRows.map((r) => [r.finding_id, r]));
   return findings.map((f) => {
     const review = byId.get(f.id);
+    const aiFix = fixes ? fixes.get(f.id) : null;
     return {
       ...f,
+      ...(aiFix ? { aiFix } : {}),
+      priority: Boolean(priorities && priorities.has(f.id)),
       reviewStatus: review?.review_status || NEEDS_REVIEW,
       reviewerNotes: review?.reviewer_notes || "",
       reviewedAt: review?.updated_at || null,
@@ -436,6 +528,8 @@ router.get(
         limit: req.query.limit,
       });
       const reviews = await repo.listFindingReviews(req.db, run.id);
+      const fixes = await repo.listAiFixes(req.db, run.id).catch(() => null);
+      const priorities = await repo.listFindingPriorities(req.db, run.id).catch(() => null);
       return res.json({
         grain: "instance",
         offset: page.offset,
@@ -445,7 +539,7 @@ router.get(
         limit: page.limit,
         returned: page.returned,
         nextOffset: page.returned ? page.offset + page.returned : null,
-        findings: mergeReviews(page.rows, reviews),
+        findings: mergeReviews(page.rows, reviews, fixes, priorities),
       });
     }
 
@@ -509,7 +603,9 @@ router.get(
         console.error("[crawlScope.findings.urlCounts]", error.message);
       }
     }
-    const merged = mergeReviews(findings, reviews);
+    const fixes = await repo.listAiFixes(req.db, run.id).catch(() => null);
+    const priorities = await repo.listFindingPriorities(req.db, run.id).catch(() => null);
+    const merged = mergeReviews(findings, reviews, fixes, priorities);
     const body = String(req.query.texts || "") === "shared"
       ? shareFindingTexts(merged)
       : { findings: merged };

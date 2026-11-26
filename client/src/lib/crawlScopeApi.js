@@ -60,6 +60,15 @@ export const cs = {
   pageSpeedStatus: (id, url) =>
     req(`/runs/${id}/results/pagespeed/status?url=${encodeURIComponent(url)}`),
 
+  // ── Suggested fixes (on request, a batch of findings at a time) ──────────
+  // Returns { fixes: { [findingId]: fix }, errors: { [findingId]: message } }.
+  suggestFixes: (id, findingIds) =>
+    req(`/runs/${id}/ai-fixes`, { method: 'POST', body: JSON.stringify({ findingIds }) }),
+
+  // Marks findings as a priority (true) or clears the mark (false).
+  savePriorities: (id, findingIds, priority) =>
+    req(`/runs/${id}/priorities`, { method: 'PATCH', body: JSON.stringify({ findingIds, priority }) }),
+
   // ── Issue review ──────────────────────────────────────────────────────────
   // Findings come back with their persisted review status and notes merged in;
   // anything never touched reads as "Needs review".

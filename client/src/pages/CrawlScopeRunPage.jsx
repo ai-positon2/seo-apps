@@ -820,6 +820,26 @@ export default function CrawlScopeRunPage() {
   }, [findings, id, toast]);
 
   /**
+   * Priority or not, for one finding or many: on screen first, put back if the
+   * write fails, like a review decision.
+   */
+  const onPriority = useCallback(async (findingIds, priority) => {
+    if (!findingIds.length) return;
+    const chosen = new Set(findingIds);
+    const previous = new Map(findings.filter((f) => chosen.has(f.id)).map((f) => [f.id, Boolean(f.priority)]));
+    setFindings((prev) => prev.map((f) => (chosen.has(f.id) ? { ...f, priority } : f)));
+    try {
+      for (let at = 0; at < findingIds.length; at += 5_000) {
+        await cs.savePriorities(id, findingIds.slice(at, at + 5_000), priority);
+      }
+    } catch (e) {
+      setFindings((prev) => prev.map((f) => (
+        previous.has(f.id) ? { ...f, priority: previous.get(f.id) } : f)));
+      toast.add({ title: 'Could not save the priority', description: e.message, variant: 'danger' });
+    }
+  }, [findings, id, toast]);
+
+  /**
    * One decision for many findings — every URL a filter shows — so triaging a
    * rule that fired 800 times is one action rather than 800. Same shape as
    * onReview: on screen first, and put back if the write fails.
@@ -1306,6 +1326,8 @@ export default function CrawlScopeRunPage() {
           key={`${openGroup.id}|${openGroup.scope || ''}`}
           group={openGroup}
           readCap={findingsCap?.shown || null}
+          onSuggestFixes={(findingIds) => cs.suggestFixes(id, findingIds)}
+          onPriority={onPriority}
           entry={catalogById.get(openGroup.id)}
           findings={findingsByRule.get(openGroup.id) || []}
           titleByUrl={titleByUrl}

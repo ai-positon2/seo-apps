@@ -6,6 +6,7 @@ import {
 import { REVIEW_STATUSES, findingEvidence, findingFix } from '../crawlHelpers';
 import { splitSentences } from '../../explain/ExplainPopover';
 import { HideCheckButton } from './HideCheck';
+import { AI_FIX_RULES, AI_FIX_BATCH } from '../aiFixRules';
 
 // ── One problem's own page ──────────────────────────────────────────────────
 //
@@ -47,13 +48,16 @@ const PAGE_SIZE = 25;
  *   no button without it (a standalone crawl has no client to keep it on)
  * @param {boolean}  [props.canHide]      false: the button is disabled, with why
  * @param {boolean}  [props.hiding]       a hide request is in flight
+ * @param {Function} [props.onSuggestFixes] (findingIds) => Promise<{ fixes, errors }>;
+ *   writes the fix itself (the alt text, the title) for a rule that takes one
  */
 export default function IssueDetail({
   group, entry, findings, titleByUrl, metrics,
   next, backLabel, onBack, onOpenNext, onReview, onBulkReview = null, onExport, readCap = null,
-  onHide = null, canHide = false, hiding = false,
+  onHide = null, canHide = false, hiding = false, onSuggestFixes = null, onPriority = null,
 }) {
   const [review, setReview] = useState('all');
+  const [priorityOnly, setPriorityOnly] = useState(false);
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
 
@@ -63,11 +67,13 @@ export default function IssueDetail({
     const q = query.trim().toLowerCase();
     return findings.filter((f) => {
       if (review !== 'all' && (f.reviewStatus || 'Needs review') !== review) return false;
+      if (priorityOnly && !f.priority) return false;
       if (!q) return true;
       return (f.url || '').toLowerCase().includes(q)
         || String(f.detail || f.detectedValue || '').toLowerCase().includes(q);
     });
-  }, [findings, review, query]);
+  }, [findings, review, query, priorityOnly]);
+  const priorityCount = findings.filter((f) => f.priority).length;
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const current = Math.min(page, pageCount);
@@ -75,6 +81,36 @@ export default function IssueDetail({
   const shown = filtered.slice(start, start + PAGE_SIZE);
 
   const triaged = findings.filter((f) => (f.reviewStatus || 'Needs review') !== 'Needs review').length;
+
+  // Suggested fixes: the ones written this visit, over those stored with the run.
+  // Copy rules name what is written ("alt text"); every other rule gets the
+  // change to make for each finding.
+  const fixNoun = AI_FIX_RULES[group.id] || 'fixes';
+  const [written, setWritten] = useState(() => new Map());
+  const [fixErrors, setFixErrors] = useState(() => new Map());
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestError, setSuggestError] = useState('');
+  const fixOf = (f) => written.get(f.id) || f.aiFix || null;
+  const missingFix = shown.filter((f) => !fixOf(f));
+  const targets = (missingFix.length ? missingFix : shown).slice(0, AI_FIX_BATCH);
+  const suggest = async () => {
+    if (!onSuggestFixes || !targets.length || suggesting) return;
+    setSuggesting(true);
+    setSuggestError('');
+    try {
+      const body = await onSuggestFixes(targets.map((f) => f.id));
+      setWritten((prev) => {
+        const next = new Map(prev);
+        for (const [fid, fix] of Object.entries(body?.fixes || {})) next.set(fid, fix);
+        return next;
+      });
+      setFixErrors(new Map(Object.entries(body?.errors || {})));
+    } catch (err) {
+      setSuggestError(err?.message || 'Could not write the fixes.');
+    } finally {
+      setSuggesting(false);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
@@ -193,6 +229,15 @@ export default function IssueDetail({
               {r === 'all' ? 'All statuses' : r}
             </Pill>
           ))}
+          {onPriority && (
+            <Pill
+              size="sm"
+              active={priorityOnly}
+              onClick={() => { setPriorityOnly((v) => !v); setPage(1); }}
+            >
+              ★ Priority only{priorityCount ? ` (${priorityCount.toLocaleString()})` : ''}
+            </Pill>
+          )}
           {/* Every URL the search and status filter show, not just this page
               of the table. A false positive marked here also carries over to
               the same issue on the next crawl of this site. */}
@@ -201,7 +246,11 @@ export default function IssueDetail({
               value=""
               aria-label={`Set the review of all ${filtered.length} URLs shown`}
               onChange={(e) => {
-                if (e.target.value) onBulkReview(filtered.map((f) => f.id), e.target.value);
+                const value = e.target.value;
+                const ids = filtered.map((f) => f.id);
+                if (value === '__priority') onPriority?.(ids, true);
+                else if (value === '__not_priority') onPriority?.(ids, false);
+                else if (value) onBulkReview(ids, value);
               }}
               style={{
                 fontSize: 12.5, padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border)',
@@ -210,9 +259,49 @@ export default function IssueDetail({
             >
               <option value="">{`Set all ${filtered.length.toLocaleString()} shown to…`}</option>
               {REVIEW_STATUSES.map((status) => <option key={status} value={status}>{status}</option>)}
+              {onPriority && <option value="__priority">★ Priority</option>}
+              {onPriority && <option value="__not_priority">Not priority</option>}
             </select>
           )}
         </div>
+
+        {fixNoun && onSuggestFixes && shown.length > 0 && (
+          <div
+            style={{
+              display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+              padding: '12px 14px', borderRadius: 'var(--r-lg)',
+              background: 'color-mix(in srgb, var(--primary) 7%, var(--card))',
+              border: '1px solid color-mix(in srgb, var(--primary) 25%, var(--border))',
+            }}
+          >
+            <OutlineButton
+              tone="accent"
+              onClick={suggest}
+              disabled={suggesting}
+              style={{ height: 34, fontSize: 12.5, padding: '0 14px' }}
+            >
+              {suggesting
+                ? `Writing ${targets.length} fix${targets.length === 1 ? '' : 'es'}…`
+                : missingFix.length
+                  ? `Write the ${fixNoun} for ${targets.length === 1 ? 'this finding' : `these ${targets.length}`}`
+                  : `Rewrite the ${fixNoun} for these ${targets.length}`}
+            </OutlineButton>
+            <span style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.5, flex: 1, minWidth: 220 }}>
+              {AI_FIX_RULES[group.id]
+                ? <>AI writes the exact fix for each row on this page of the table, from the page itself
+                  {group.id === 'image-alt-missing' ? ' and the image' : ''}, with the tag to paste.</>
+                : <>AI writes the specific change for each row on this page of the table: it checks what
+                  each link or file answers now and looks through this crawl for the working URL it was
+                  meant to be.</>}
+              {' '}Check each one before publishing.{suggesting ? ' This can take up to a minute.' : ''}
+            </span>
+            {suggestError && (
+              <span role="alert" style={{ fontSize: 12.5, color: 'var(--danger, #B3261E)', width: '100%' }}>
+                {suggestError}
+              </span>
+            )}
+          </div>
+        )}
 
         <TableFrame>
           <thead>
@@ -220,6 +309,7 @@ export default function IssueDetail({
               <Th nowrap>URL</Th>
               <Th nowrap>What we found there</Th>
               <Th nowrap>Review</Th>
+              {onPriority && <Th nowrap>Priority</Th>}
             </tr>
           </thead>
           <tbody>
@@ -303,11 +393,17 @@ export default function IssueDetail({
                         (title, meta description, H1) and, for rules that build
                         one from this page's evidence, advice naming its URLs.
                         The card above carries the rule's general fix. */}
+                    {fixOf(f) && <SuggestedFix fix={fixOf(f)} />}
+                    {!fixOf(f) && fixErrors.get(f.id) && (
+                      <div style={{ marginTop: 6, fontSize: 12, color: 'var(--text-3)' }}>
+                        {fixErrors.get(f.id)}
+                      </div>
+                    )}
                     {(() => {
                       const { suggestion, fix } = findingFix(f, entry);
                       return (
                         <>
-                          {suggestion && (
+                          {suggestion && !fixOf(f) && (
                             <div style={{ marginTop: 6, fontSize: 12.5, color: 'var(--text)' }}>
                               <strong style={{ fontWeight: 600 }}>Suggested:</strong> {suggestion}
                             </div>
@@ -335,12 +431,31 @@ export default function IssueDetail({
                       {REVIEW_STATUSES.map((r) => <option key={r} value={r}>{r}</option>)}
                     </select>
                   </td>
+                  {onPriority && (
+                    <td style={{ padding: '12px 14px' }}>
+                      <select
+                        value={f.priority ? 'priority' : 'not'}
+                        onChange={(e) => onPriority([f.id], e.target.value === 'priority')}
+                        aria-label={`Priority for ${f.url}`}
+                        style={{
+                          fontFamily: 'var(--font-sans)', fontSize: 11, padding: '3px 8px',
+                          borderRadius: 6, cursor: 'pointer', border: '1px solid transparent',
+                          fontWeight: f.priority ? 600 : 400,
+                          background: f.priority ? 'color-mix(in srgb, #D93025 12%, var(--card))' : 'var(--surface)',
+                          color: f.priority ? '#B3261E' : 'var(--text-2)',
+                        }}
+                      >
+                        <option value="not">Not priority</option>
+                        <option value="priority">★ Priority</option>
+                      </select>
+                    </td>
+                  )}
                 </tr>
               );
             })}
             {!shown.length && (
               <tr>
-                <td colSpan={3} style={{ padding: '18px 14px', fontSize: 13 }}>
+                <td colSpan={onPriority ? 4 : 3} style={{ padding: '18px 14px', fontSize: 13 }}>
                   {findings.length ? (
                     <span style={{ color: 'var(--text-3)' }}>
                       No finding matches that search and filter.
@@ -525,5 +640,81 @@ function FixCard({ recommendation, detection, ruleId }) {
         <span className="issue-meta" style={{ fontFamily: 'var(--font-mono)' }}>{ruleId}</span>
       </div>
     </Panel>
+  );
+}
+
+// ── One written fix ─────────────────────────────────────────────────────────
+// The copy itself, the exact tag to paste (built by the server from the copy,
+// not written by the model), and where it goes.
+function SuggestedFix({ fix }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(fix.snippet || fix.value || '');
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { /* clipboard blocked: the tag is still selectable */ }
+  };
+  return (
+    <div
+      style={{
+        marginTop: 8, padding: '10px 12px', borderRadius: 8, display: 'flex', flexDirection: 'column', gap: 6,
+        background: 'color-mix(in srgb, var(--primary) 6%, var(--card))',
+        border: '1px solid color-mix(in srgb, var(--primary) 22%, var(--border))',
+      }}
+    >
+      <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.45 }}>
+        <strong style={{ fontWeight: 600 }}>Suggested fix:</strong>{' '}
+        {fix.decorative
+          ? <em>Decorative image: leave the alt empty</em>
+          : fix.kind === 'general' ? fix.value : `“${fix.value}”`}
+      </div>
+      {fix.before && (
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-3)', width: 40, flexShrink: 0, paddingTop: 6 }}>Before</span>
+          <code
+            style={{
+              flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--text-3)',
+              background: 'var(--surface)', padding: '6px 8px', borderRadius: 6, wordBreak: 'break-all',
+              textDecoration: 'line-through',
+            }}
+          >
+            {fix.before}
+          </code>
+        </div>
+      )}
+      {fix.snippet && (
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+          {fix.before && (
+            <span style={{ fontSize: 11, color: 'var(--text-3)', width: 40, flexShrink: 0, paddingTop: 6 }}>After</span>
+          )}
+          <code
+            style={{
+              flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--text-2)',
+              background: 'var(--surface)', padding: '6px 8px', borderRadius: 6, wordBreak: 'break-all',
+            }}
+          >
+            {fix.snippet}
+          </code>
+          <button
+            type="button"
+            onClick={copy}
+            style={{
+              flexShrink: 0, fontSize: 11.5, padding: '5px 10px', borderRadius: 6, cursor: 'pointer',
+              border: '1px solid var(--border)', background: 'var(--card)', color: 'var(--text)',
+              fontFamily: 'var(--font-sans)',
+            }}
+          >
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </div>
+      )}
+      {(fix.place || fix.why) && (
+        <span style={{ fontSize: 11.5, color: 'var(--text-3)', lineHeight: 1.45 }}>
+          {[fix.place, fix.why].filter(Boolean).join(' ')}
+          {fix.context === 'stored crawl' ? ' (Written from the stored crawl: the page could not be fetched.)' : ''}
+        </span>
+      )}
+    </div>
   );
 }

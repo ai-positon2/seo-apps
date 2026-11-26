@@ -1607,6 +1607,119 @@ async function updateResultPagespeed(client, runId, url, pagespeed) {
   });
 }
 
+// Suggested fixes (crawlScope/aiFixes.js), kept on the page's result row the
+// way PageSpeed results are: data.aiFixes = { [findingId]: fix }. The finding
+// instances are immutable evidence, so the suggestion sits beside them, merged
+// with what the row already holds.
+async function saveAiFixes(client, runId, url, fixesById) {
+  return client.tx(async (t) => {
+    const row = await t.maybeOne(
+      `select id, data from crawl_run_results
+        where run_id = $1 and url = $2
+        order by id asc
+        limit 1
+        for update`,
+      [runId, url],
+    );
+    if (!row) return null;
+    const aiFixes = { ...((row.data && row.data.aiFixes) || {}), ...fixesById };
+    const data = { ...(row.data || {}), aiFixes };
+    await t.query(
+      `update crawl_run_results set data = $1 where id = $2`,
+      [json(data), row.id],
+    );
+    return aiFixes;
+  });
+}
+
+// Which findings a reviewer marked as a priority, kept as a list of finding
+// ids on the run's first result row (data.findingPriorities) — one row per
+// run, so no lookup of which page a finding is on, and no migration. Locked
+// for the update, so two reviewers marking at once do not lose each other's.
+async function saveFindingPriorities(client, runId, findingIds, priority) {
+  return client.tx(async (t) => {
+    const row = await t.maybeOne(
+      `select id, data from crawl_run_results
+        where run_id = $1
+        order by id asc
+        limit 1
+        for update`,
+      [runId],
+    );
+    if (!row) return null;
+    const marked = new Set(Array.isArray(row.data?.findingPriorities) ? row.data.findingPriorities : []);
+    for (const id of findingIds) {
+      if (priority) marked.add(id); else marked.delete(id);
+    }
+    const data = { ...(row.data || {}), findingPriorities: [...marked] };
+    await t.query(
+      `update crawl_run_results set data = $1 where id = $2`,
+      [json(data), row.id],
+    );
+    return marked;
+  });
+}
+
+async function listFindingPriorities(client, runId) {
+  const row = await client.maybeOne(
+    `select data->'findingPriorities' as ids
+       from crawl_run_results
+      where run_id = $1
+      order by id asc
+      limit 1`,
+    [runId],
+  );
+  return new Set(Array.isArray(row?.ids) ? row.ids : []);
+}
+
+// Every stored suggestion for a run, as findingId → fix.
+async function listAiFixes(client, runId) {
+  const rows = await client.rows(
+    `select data->'aiFixes' as fixes
+       from crawl_run_results
+      where run_id = $1 and data ? 'aiFixes'`,
+    [runId],
+  );
+  const out = new Map();
+  for (const r of rows) {
+    for (const [id, fix] of Object.entries(r.fixes || {})) out.set(id, fix);
+  }
+  return out;
+}
+
+// Every URL in a run that answered 2xx, with its content type: where a fix
+// for a broken link or image looks for the working file it probably meant.
+async function listWorkingUrls(client, runId, { limit = 50_000 } = {}) {
+  return client.rows(
+    `select url, coalesce(data->>'contentType', '') as "contentType"
+       from crawl_run_results
+      where run_id = $1
+        and jsonb_typeof(data->'status') = 'number'
+        and (data->>'status')::numeric between 200 and 299
+      limit $2`,
+    [runId, limit],
+  );
+}
+
+// The stored facts a suggestion falls back to when the live page cannot be
+// fetched: title, meta description, headings and the opening text.
+async function listResultContext(client, runId, urls) {
+  if (!urls.length) return new Map();
+  const rows = await client.rows(
+    `select distinct on (url) url,
+            data->>'title' as title,
+            data->>'metaDescription' as "metaDescription",
+            data->>'h1' as h1,
+            data->>'h2' as h2,
+            data->>'contentSample' as "contentSample"
+       from crawl_run_results
+      where run_id = $1 and url = any($2)
+      order by url, id asc`,
+    [runId, urls],
+  );
+  return new Map(rows.map((r) => [r.url, r]));
+}
+
 // ── Page category (V10.0) ───────────────────────────────────────────────────
 // See supabase/migrations/0022_page_category.sql for why these are database
 // functions rather than per-row writes: a per-row UPDATE loop over a
@@ -1788,6 +1901,12 @@ module.exports = {
   deleteRunCompletion,
   listResults,
   updateResultPagespeed,
+  saveAiFixes,
+  saveFindingPriorities,
+  listFindingPriorities,
+  listAiFixes,
+  listResultContext,
+  listWorkingUrls,
   patchResultCategories,
   patchResultData,
   upsertPageCategories,
