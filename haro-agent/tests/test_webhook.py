@@ -177,6 +177,42 @@ def test_mailparser_webhook_handles_missing_body_gracefully(client):
     assert resp.get_json()["status"] == "ignored"
 
 
+def test_postmark_webhook_accepts_valid_payload_and_records_state(client):
+    subject = f"HARO Queries for {_DIGEST_DATE} - Evening Edition"
+    resp = client.post(
+        "/webhook/inbound-email-postmark",
+        json={
+            "TextBody": _DIGEST_BODY,
+            "Subject": subject,
+            "MessageID": "postmark-test-1",
+            "Date": _NOW.strftime("%a, %d %b %Y %H:%M:%S +0000"),
+        },
+        headers=_basic_auth_header("wuser", "wpass"),
+    )
+    assert resp.status_code == 200
+    body_json = resp.get_json()
+    assert body_json["status"] == "ok"
+    assert body_json["message_id"] == "postmark:postmark-test-1"
+
+
+def test_postmark_webhook_rejects_missing_auth(client):
+    resp = client.post(
+        "/webhook/inbound-email-postmark",
+        json={"TextBody": "1) Summary: test", "Subject": "s", "MessageID": "x"},
+    )
+    assert resp.status_code == 401
+
+
+def test_postmark_webhook_handles_missing_body_gracefully(client):
+    resp = client.post(
+        "/webhook/inbound-email-postmark",
+        json={"Subject": "no TextBody field", "MessageID": "x"},
+        headers=_basic_auth_header("wuser", "wpass"),
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "ignored"
+
+
 def test_inbox_page_shows_raw_email_regardless_of_digest_status(client):
     """The /inbox page must log every inbound email (not just recognized HARO
     digests), since its whole purpose is reading content CloudMailin delivered

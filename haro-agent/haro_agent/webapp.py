@@ -17,6 +17,7 @@ from flask import Flask, make_response, redirect, request, url_for
 from .config import load_profiles
 from .inbound import InboundPayloadError, parse_cloudmailin_payload
 from .mailparser_inbound import MailparserPayloadError, parse_mailparser_payload
+from .postmark_inbound import PostmarkPayloadError, parse_postmark_payload
 from .pipeline import PipelineConfig, load_dotenv, parse_as_of, run_pipeline, run_single_email
 from .state import MAX_INBOX_LOG_ENTRIES, StateStore
 
@@ -279,6 +280,24 @@ def create_app() -> Flask:
 
         return _process_inbound_email(raw_email)
 
+    @app.route("/webhook/inbound-email-postmark", methods=["POST"])
+    def inbound_email_webhook_postmark():
+        """Postmark Inbound Webhook alternative to /webhook/inbound-email. Postmark
+        does genuine MIME parsing of the real forwarded message and POSTs it
+        straight as JSON (TextBody/Subject/MessageID/Date) - no custom field
+        templates or query-string token passing needed, unlike Mailparser."""
+        if not _basic_auth_ok("WEBHOOK_AUTH_USER", "WEBHOOK_AUTH_PASS"):
+            return _unauthorized("HARO inbound webhook")
+
+        data = request.get_json(silent=True)
+        try:
+            raw_email = parse_postmark_payload(data)
+        except PostmarkPayloadError as exc:
+            print(f"[webhook] postmark payload parse failed: {exc}", file=sys.stderr)
+            return {"status": "ignored", "reason": str(exc)}, 200
+
+        return _process_inbound_email(raw_email)
+
     @app.route("/reports")
     def list_reports():
         reports_dir = Path(DEFAULT_REPORTS_DIR)
@@ -366,9 +385,10 @@ def create_app() -> Flask:
 </div>
 """
         body = f"""<h1>Inbox</h1>
-<p class="muted">The last {MAX_INBOX_LOG_ENTRIES} raw emails CloudMailin delivered to the webhook, regardless of whether they
-were recognized as a HARO digest - e.g. to read a Gmail forwarding-confirmation
-code, since CloudMailin's own dashboard never shows message content.</p>
+<p class="muted">The last {MAX_INBOX_LOG_ENTRIES} raw emails delivered to any of the inbound-email
+webhooks, regardless of whether they were recognized as a HARO digest - e.g. to
+read a Gmail forwarding-confirmation code, since the mail-forwarding provider's
+own dashboard doesn't always show message content.</p>
 {cards}"""
         return _shell("Inbox", body)
 

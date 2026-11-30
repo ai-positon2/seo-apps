@@ -234,6 +234,38 @@ Once CloudMailin is wired up, send a test email through it (most inbound-email
 services have a "send test message" button) and confirm it shows up on the deployed
 app's `/state` page.
 
+### Alternative: Postmark Inbound Webhook (current live provider)
+
+Postmark's Inbound Webhook is a direct substitute for CloudMailin above — same
+idea (Gmail forwards to a provider-issued inbound address, the provider POSTs
+JSON straight to the app), but aimed at production transactional/inbound email
+rather than a consumer automation tool with a task quota, which is what took
+down both Mailparser.io and Zapier's free plan previously. It posts to
+`/webhook/inbound-email-postmark`, parsed by `postmark_inbound.py`.
+
+1. Sign up at postmarkapp.com, create a server, and under that server add an
+   **Inbound** stream (Message Streams → Inbound, or the default inbound stream
+   a new server comes with).
+2. Postmark hands you an inbound address like
+   `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx@inbound.postmarkapp.com` — use that
+   as the **Forward it to** target in the Gmail filter from step 1 above
+   (`from:(helpareporter.com)` → forward to this address).
+3. On that Inbound stream's settings, set **Webhook URL** to
+   `https://<WEBHOOK_AUTH_USER>:<WEBHOOK_AUTH_PASS>@<your-app>.up.railway.app/webhook/inbound-email-postmark`
+   (same Basic Auth credentials as `WEBHOOK_AUTH_USER`/`WEBHOOK_AUTH_PASS` on
+   Railway). Leave "Include raw email content" off — the default JSON payload
+   already has `TextBody`/`Subject`/`MessageID`/`Date`, which is all
+   `postmark_inbound.py` reads.
+4. Send a test email through Postmark's own "Send test" button on that stream
+   and confirm it shows up on the deployed app's `/inbox` page, then forward a
+   real HARO digest through the Gmail filter and confirm it shows up on `/state`.
+
+Postmark's free tier covers 100 inbound/outbound messages per month combined,
+which comfortably covers HARO's 3 digests/day (~90/month); paid tiers are cheap
+per-email beyond that with no "Zap paused" risk, since there's no workflow to
+pause — inbound parsing is Postmark's core product, not a side feature of an
+automation tool.
+
 ## Polling instead (Gmail OAuth, if you do have DNS/Cloud Console access)
 
 The spec's original design is polling every 3 hours, 6am–11pm IST, 5+ runs/day (3 on
