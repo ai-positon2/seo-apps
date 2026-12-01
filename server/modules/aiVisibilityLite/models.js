@@ -49,6 +49,14 @@
 const OPENAI_MODEL = process.env.AIVL_OPENAI_MODEL || 'gpt-5-nano';
 const ANTHROPIC_MODEL = process.env.AIVL_ANTHROPIC_MODEL || 'claude-haiku-4-5';
 const GOOGLE_MODEL = process.env.AIVL_GOOGLE_MODEL || 'gemini-3.5-flash-lite';
+// Grok, the fourth engine (surfaces/xaiApi.js): xAI's non-reasoning tier, the
+// cheapest of its models listed for this key on 2026-12-01 that runs the
+// web_search tool. Not in PRICING yet — its rate was not verified — so its
+// captures store a NULL (unknown) cost rather than a guessed one.
+const XAI_MODEL = process.env.AIVL_XAI_MODEL || 'grok-4.20-0309-non-reasoning';
+// Its searches and their reasoning items share the output budget, as on
+// OpenAI's Responses API: 1,500 cut answers short in testing.
+const XAI_MAX_OUTPUT_TOKENS = Number(process.env.AIVL_XAI_MAX_OUTPUT_TOKENS) || 4_000;
 
 // The web-search tool version for Anthropic.
 //
@@ -151,6 +159,8 @@ module.exports = {
   OPENAI_MODEL,
   ANTHROPIC_MODEL,
   GOOGLE_MODEL,
+  XAI_MODEL,
+  XAI_MAX_OUTPUT_TOKENS,
   PRICING,
   costOf,
   ANTHROPIC_WEB_SEARCH_TOOL,

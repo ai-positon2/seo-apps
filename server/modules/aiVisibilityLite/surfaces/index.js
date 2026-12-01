@@ -1,4 +1,4 @@
-// ── The three API surfaces ───────────────────────────────────────────────────
+// ── The API surfaces: ChatGPT, Claude, Gemini, Grok ───────────────────────────────────────────────────
 //
 // A deliberately small mirror of modules/aiVisibility/surfaces/index.js, and
 // the reason it is separate rather than shared is worth stating plainly:
@@ -16,6 +16,7 @@
 const openaiApi = require('./openaiApi');
 const anthropicApi = require('./anthropicApi');
 const googleApi = require('./googleApi');
+const xaiApi = require('./xaiApi');
 
 // Keyed `engine:provider`, the same convention v1 uses, so a surface id read off
 // a stored row means the same thing in both modules.
@@ -23,6 +24,7 @@ const SURFACES = {
   [`${openaiApi.ENGINE}:${openaiApi.PROVIDER}`]: openaiApi,
   [`${anthropicApi.ENGINE}:${anthropicApi.PROVIDER}`]: anthropicApi,
   [`${googleApi.ENGINE}:${googleApi.PROVIDER}`]: googleApi,
+  [`${xaiApi.ENGINE}:${xaiApi.PROVIDER}`]: xaiApi,
 };
 
 // Every run measures all three. Unlike v1 — where the surface set is a real

@@ -11,7 +11,7 @@
 // guard describe.js applies to quotes), so a name the model invents never
 // reaches a report.
 
-const { createLlmClient } = require('../../services/llmProviders');
+const { llmClient: createLlmClient } = require('./keys');
 const { chatParams } = require('../../locationPageBuilder/llmParams');
 const { namesBrand } = require('../aiVisibility/capture');
 const { flatten, parseReply } = require('./describe');

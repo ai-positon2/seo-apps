@@ -22,6 +22,7 @@
 // applies identically here.
 
 const Anthropic = require('@anthropic-ai/sdk');
+const { keyFor } = require('../keys');
 const {
   ANTHROPIC_MODEL, ANTHROPIC_WEB_SEARCH_TOOL, MAX_SEARCHES_PER_ANSWER,
   MAX_OUTPUT_TOKENS, REQUEST_TIMEOUT_MS, costOf,
@@ -34,9 +35,9 @@ const ACCESS = 'api';
 
 const ALWAYS_ANSWERS = true;
 
+// AI Visibility's own Anthropic key if one is set (keys.js), else the shared one.
 function hasKey() {
-  const k = process.env.ANTHROPIC_API_KEY;
-  return Boolean(k) && k !== 'your_anthropic_api_key_here';
+  return Boolean(keyFor('anthropic'));
 }
 
 let _client = null;
@@ -47,7 +48,7 @@ function client() {
     // way rather than pinning to whichever one this install happens to have.
     const Ctor = Anthropic.default || Anthropic;
     _client = new Ctor({
-      apiKey: process.env.ANTHROPIC_API_KEY,
+      apiKey: keyFor('anthropic'),
       timeout: REQUEST_TIMEOUT_MS,
       // measure.js owns retries. See openaiApi.js.
       maxRetries: 0,

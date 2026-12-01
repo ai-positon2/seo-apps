@@ -1748,7 +1748,7 @@ const SCORE_BASIS = {
   // on, rather than the consumer UIs driven through a browser. Worded to say so,
   // because the two numbers are not interchangeable and a reader comparing them
   // needs to know which one they are looking at.
-  ai_visibility_lite: 'the share of measured prompts in which ChatGPT, Claude or Gemini names the brand when asked through their APIs with web search enabled, over the prompts that were actually captured',
+  ai_visibility_lite: 'the share of measured prompts in which ChatGPT, Claude, Gemini or Grok names the brand when asked through their APIs with web search enabled, over the prompts that were actually captured',
   // Versioned: the dashboard compares a run with the previous one only when
   // their basis matches (overview.js moduleChanges), so a method change is
   // labelled rather than read as the site improving or slipping.

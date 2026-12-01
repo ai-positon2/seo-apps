@@ -23,6 +23,7 @@
 // be both wrong and rejected.
 
 const OpenAI = require('openai');
+const { keyFor } = require('../keys');
 const {
   OPENAI_MODEL, MAX_SEARCHES_PER_ANSWER, OPENAI_MAX_OUTPUT_TOKENS,
   OPENAI_REASONING_EFFORT, REQUEST_TIMEOUT_MS, costOf,
@@ -38,16 +39,16 @@ const ACCESS = 'api';
 // chat surfaces set, and the reason measure.js retries an empty answer once.
 const ALWAYS_ANSWERS = true;
 
+// AI Visibility's own OpenAI key (keys.js), the shared one while it is unset.
 function hasKey() {
-  const k = process.env.OPENAI_API_KEY;
-  return Boolean(k) && k !== 'your_openai_api_key_here';
+  return Boolean(keyFor('openai'));
 }
 
 let _client = null;
 function client() {
   if (!_client) {
     _client = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
+      apiKey: keyFor('openai'),
       timeout: REQUEST_TIMEOUT_MS,
       // measure.js owns retries, and it distinguishes an empty answer from a
       // transport failure. A second retry layer underneath would double the

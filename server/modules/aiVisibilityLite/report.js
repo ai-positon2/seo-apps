@@ -1556,6 +1556,26 @@ function build({
       groundedRate: fmt.metric(fmt.ratio(engineGrounded, rows.length), 'percent'),
     };
   });
+  // A model connected since these answers were taken (Grok, added 1 Dec) is
+  // listed as not asked yet rather than left off, so the page says it is coming
+  // instead of looking as if it was never added. It carries no answers, so no
+  // figure below counts it.
+  for (const id of require('./surfaces').readySurfaceIds()) {
+    const engine = id.split(':')[0];
+    if (engines.some((e) => e.engine === engine)) continue;
+    engines.push({
+      engine,
+      surfaceLabel: require('./surfaces').surfaceFor(id)?.LABEL || engine,
+      notYetAsked: true,
+      answers: 0,
+      failed: 0,
+      failureReasons: [],
+      measured: 0,
+      named: 0,
+      namedRate: fmt.metric(null, 'percent'),
+      groundedRate: fmt.metric(null, 'percent'),
+    });
+  }
 
   // The newest run on its own: older runs in the window can still carry a
   // model's figures after it stopped answering, which hid the loss.
@@ -1673,7 +1693,7 @@ function build({
       answersMeasured: measured.length,
       // Which engines this period's figures rest on.
       enginesMeasured: engines.filter((e) => e.measured > 0).length,
-      enginesAsked: engines.length,
+      enginesAsked: engines.filter((e) => !e.notYetAsked).length,
       enginesUnavailable,
       // Models that failed outright on the latest run but are not in
       // enginesUnavailable (short names: 'Claude'); latestRun.at is its date.

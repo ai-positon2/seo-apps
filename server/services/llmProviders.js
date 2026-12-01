@@ -61,19 +61,24 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 // .create`), backed by whichever provider `modelId` belongs to. `client.model`
 // carries the resolved model id so call sites can do `model: client.model`
 // instead of a hardcoded string.
-function createLlmClient(modelId) {
+//
+// `apiKey` replaces the provider's shared key for this client only: a module
+// with keys of its own (AI Visibility, aiVisibilityLite/keys.js) passes them.
+function createLlmClient(modelId, { apiKey } = {}) {
   const resolved = resolveModelId(modelId);
   const provider = providerForModel(resolved);
 
   let client;
   if (provider === 'anthropic') {
-    if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not configured on the server.');
-    client = new OpenAI({ apiKey: process.env.ANTHROPIC_API_KEY, baseURL: 'https://api.anthropic.com/v1/' });
+    const key = apiKey || process.env.ANTHROPIC_API_KEY;
+    if (!key) throw new Error('ANTHROPIC_API_KEY is not configured on the server.');
+    client = new OpenAI({ apiKey: key, baseURL: 'https://api.anthropic.com/v1/' });
   } else if (provider === 'google') {
-    if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY is not configured on the server.');
-    client = new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' });
+    const key = apiKey || process.env.GEMINI_API_KEY;
+    if (!key) throw new Error('GEMINI_API_KEY is not configured on the server.');
+    client = new OpenAI({ apiKey: key, baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/' });
   } else {
-    client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    client = new OpenAI({ apiKey: apiKey || process.env.OPENAI_API_KEY });
   }
   client.model = resolved;
   client.provider = provider;

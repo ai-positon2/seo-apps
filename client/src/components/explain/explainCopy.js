@@ -229,7 +229,7 @@ export const EXPLAINERS = {
     s: 'How often AI assistants such as ChatGPT name the brand when people ask about its services.',
     why: 'More buyers ask an AI assistant before they search. If the brand isn’t named, it isn’t considered.',
     good: 'Named in most answers, and ahead of competitors.',
-    calc: 'The share of measured answers that name the brand when ChatGPT, Claude and Gemini are asked this project’s prompts through their APIs, with web search on. The answers are pooled from up to 6 recent runs in the last 30 days, not only the latest. Prompts that failed to capture are left out, not counted as misses. The report’s headline ring shows the same figure, with its likely range.',
+    calc: 'The share of measured answers that name the brand when ChatGPT, Claude, Gemini and Grok are asked this project’s prompts through their APIs, with web search on. The answers are pooled from up to 6 recent runs in the last 30 days, not only the latest. Prompts that failed to capture are left out, not counted as misses. The report’s headline ring shows the same figure, with its likely range.',
     src: 'Up to 6 recent AI Visibility runs',
     next: (ctx) => (ctx.module?.key === 'ai_visibility'
       ? { label: 'Open AI Visibility to see which questions you’re missing.', screen: 'aivis' }
@@ -443,7 +443,7 @@ export const EXPLAINERS = {
     s: 'The share of AI answers that name the brand when real customer questions are asked.',
     why: 'It’s the headline answer to “are we winning in AI search?”',
     good: 'Named in half the answers or more (“Usually named”). Under 1 in 10 is “Rarely named”.',
-    calc: 'Answers that name the brand ÷ answers measured, from ChatGPT, Claude and Gemini over the last 30 days. With about 30 answers the figure is uncertain by roughly ±15 points, so the range is shown and smaller changes get no arrow. Position, how warmly you’re described and how often your site is cited are shown beside it, not blended in. It is the same figure as the dashboard card.',
+    calc: 'Answers that name the brand ÷ answers measured, from ChatGPT, Claude, Gemini and Grok over the last 30 days. With about 40 answers a run the figure is uncertain by roughly ±15 points, so the range is shown and smaller changes get no arrow. Position, how warmly you’re described and how often your site is cited are shown beside it, not blended in. It is the same figure as the dashboard card.',
     src: (ctx) => answersSrc(ctx.answersMeasured, 'Measured answers'),
     next: { label: 'Open the weakest questions to see where you’re not named.' },
   },
@@ -502,7 +502,7 @@ export const EXPLAINERS = {
     why: 'It tells you where effort is most needed.',
     good: 'A small gap between the models.',
     calc: 'Visibility worked out separately for each model.',
-    src: 'ChatGPT, Claude and Gemini',
+    src: 'ChatGPT, Claude, Gemini and Grok',
     next: { label: 'Start with the model that names you least.' },
   },
   l_brands: {

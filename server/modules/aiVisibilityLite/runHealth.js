@@ -13,7 +13,7 @@
 // Pure functions, no I/O: run.js writes the result onto the run's payload,
 // report.js reads it off the captures, routes.js off older runs' payloads.
 
-const ENGINE_NAMES = { openai: 'ChatGPT', anthropic: 'Claude', google: 'Gemini' };
+const ENGINE_NAMES = { openai: 'ChatGPT', anthropic: 'Claude', google: 'Gemini', xai: 'Grok' };
 
 // A run is partial when a model answered nothing, or when more than this share
 // of all its answers failed — the same 90% line coverage warns at.

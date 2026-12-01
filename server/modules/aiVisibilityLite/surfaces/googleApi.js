@@ -25,6 +25,7 @@
 const {
   GOOGLE_MODEL, MAX_OUTPUT_TOKENS, REQUEST_TIMEOUT_MS, costOf,
 } = require('../models');
+const { keyFor } = require('../keys');
 
 const ENGINE = 'google';
 const PROVIDER = 'api';
@@ -35,9 +36,9 @@ const ALWAYS_ANSWERS = true;
 
 const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
+// AI Visibility's own Gemini key (keys.js), the shared one while it is unset.
 function hasKey() {
-  const k = process.env.GEMINI_API_KEY;
-  return Boolean(k) && k !== 'your_gemini_api_key_here';
+  return Boolean(keyFor('google'));
 }
 
 /** The prose, joined across parts. */
@@ -115,7 +116,7 @@ async function capture(prompt) {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-goog-api-key': process.env.GEMINI_API_KEY,
+        'x-goog-api-key': keyFor('google'),
       },
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text }] }],

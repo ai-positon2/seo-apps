@@ -40,7 +40,7 @@
 // to come from is discarded along with what it was meant to back. This is the
 // same rule llmExtract.js applies to proposed brands, for the same reason.
 
-const { createLlmClient } = require('../../services/llmProviders');
+const { llmClient: createLlmClient } = require('./keys');
 const { chatParams } = require('../../locationPageBuilder/llmParams');
 
 const MODEL = process.env.AIVL_DESCRIBE_MODEL || 'gpt-4o-mini';

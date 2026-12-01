@@ -25,7 +25,7 @@
 // other. Ten independent calls reliably produce ten rewordings of the same
 // question, which measures one thing ten times.
 
-const { createLlmClient } = require('../../services/llmProviders');
+const { llmClient: createLlmClient } = require('./keys');
 const { chatParams } = require('../../locationPageBuilder/llmParams');
 const promptValidator = require('../aiVisibility/promptValidator');
 const { AUTO_PROMPT_COUNT } = require('./models');

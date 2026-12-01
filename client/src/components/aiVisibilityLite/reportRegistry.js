@@ -138,6 +138,7 @@ export const ENGINE_LABELS = {
   openai: 'ChatGPT',
   anthropic: 'Claude',
   google: 'Gemini',
+  xai: 'Grok',
 };
 
 export const engineLabel = (engine) => ENGINE_LABELS[engine] || engine;

@@ -22,7 +22,7 @@
 // v1's prompt generation, so both modules see a page the same way.
 
 const { readableFromHtml } = require('../aiVisibility/pagePrompts');
-const { createLlmClient } = require('../../services/llmProviders');
+const { llmClient: createLlmClient } = require('./keys');
 const { chatParams } = require('../../locationPageBuilder/llmParams');
 
 // Named explicitly rather than inherited from the app default, for the reason

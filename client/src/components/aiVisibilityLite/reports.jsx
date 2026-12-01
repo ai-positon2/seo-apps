@@ -661,7 +661,9 @@ function EngineDotCards({ byEngine }) {
               </div>
             )}
             <div style={{ fontSize: 12.5, color: 'var(--text-2)', marginTop: 10 }}>
-              {!e.measured
+              {e.notYetAsked
+                ? 'Connected after these answers were taken; it joins the next run'
+                : !e.measured
                 ? `Could not be measured${e.failureReasons?.[0] ? ` — ${e.failureReasons[0].text}` : ''}`
                 : e.named === 0
                   ? `Didn’t mention you in any of ${e.measured} answers`
@@ -1898,7 +1900,7 @@ export function QuestionsReport({ report }) {
           </div>
         </div>
         <Muted size={11}>
-          Each prompt is asked of all three models. A tick means that model named you; hover a model for detail.
+          Each prompt is asked of every connected model. A tick means that model named you; hover a model for detail.
         </Muted>
 
         <div style={{ display: 'grid', gap: 10, marginTop: 14 }}>
@@ -2638,6 +2640,8 @@ const ENGINE_VISUAL = {
   openai: { tint: '#E7F4EF', logo: openaiLogo },
   anthropic: { tint: '#FBECE5', logo: claudeLogo },
   google: { tint: '#ECEFFC', logo: geminiLogo, cropLeftSquare: true },
+  // No logo asset yet: the card shows Grok's initial.
+  xai: { tint: '#EDEDED', logo: null },
 };
 const DEFAULT_ENGINE_VISUAL = { tint: 'var(--surface)', logo: null };
 

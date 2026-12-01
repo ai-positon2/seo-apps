@@ -26,7 +26,7 @@
 // the business's own names are matched: unchecked candidates include generic
 // words, and keeping them inflated "named" whenever the check was down.
 
-const { createLlmClient } = require('../../services/llmProviders');
+const { llmClient: createLlmClient } = require('./keys');
 const { chatParams } = require('../../locationPageBuilder/llmParams');
 const { brandFrom, competitorsFrom } = require('../aiVisibility/run');
 
