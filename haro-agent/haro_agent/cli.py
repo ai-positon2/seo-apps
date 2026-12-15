@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_parser = sub.add_parser("run", help="Run one HARO check")
-    run_parser.add_argument("--source", choices=["local", "gmail"], default="local")
+    run_parser.add_argument("--source", choices=["local", "gmail", "gmail_imap"], default="local")
     run_parser.add_argument("--samples-dir", default="samples", help="Used when --source local")
     run_parser.add_argument("--profiles", default="config/profiles.example.yaml")
     run_parser.add_argument("--settings", default="config/settings.example.yaml")

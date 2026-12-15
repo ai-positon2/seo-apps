@@ -118,6 +118,10 @@ def _build_mailbox(config: PipelineConfig):
         from .mailbox.gmail import GmailMailbox
 
         return GmailMailbox()
+    if config.source == "gmail_imap":
+        from .mailbox.gmail_imap import GmailImapMailbox
+
+        return GmailImapMailbox()
     raise ValueError(f"Unknown source {config.source!r}")
 
 

@@ -105,7 +105,7 @@ def create_app() -> Flask:
         # since run_pipeline/StateStore is idempotent per Gmail message id.
         interval_hours = float(os.environ.get("GMAIL_POLL_INTERVAL_HOURS", "3"))
         return PipelineConfig(
-            source="gmail",
+            source=os.environ.get("GMAIL_POLL_SOURCE", "gmail"),
             profiles_path=DEFAULT_PROFILES_PATH,
             settings_path=DEFAULT_SETTINGS_PATH,
             state_dir=DEFAULT_STATE_DIR,
@@ -173,6 +173,7 @@ def create_app() -> Flask:
       <select name="source">
         <option value="local" selected>local fixtures ({DEFAULT_SAMPLES_DIR}/)</option>
         <option value="gmail">gmail (requires OAuth setup)</option>
+        <option value="gmail_imap">gmail_imap (requires an app password, no OAuth)</option>
       </select>
     </div>
     <div><label>Scoring engine</label>

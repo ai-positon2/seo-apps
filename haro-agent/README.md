@@ -326,6 +326,50 @@ deployed app itself reads that inbox straight from the Gmail API (read-only OAut
    before (Zapier, Postmark, etc.) - harmless if left on due to idempotency, but
    no longer needed and no longer billed.
 
+### Simpler alternative: IMAP + an App Password (no Cloud Console at all)
+
+The OAuth path above needs a Google Cloud Console project, an OAuth consent
+screen, and a registered test user before any token can be minted - steps a
+Google Workspace admin can block for an institutional account (e.g. a college
+`.ac.in` address), and that are unnecessary ceremony for a plain personal
+Gmail account too. `mailbox/gmail_imap.py` reads the same inbox over plain
+IMAP instead, authenticating with a Google **App Password** - a 16-character,
+single-purpose, independently revocable credential the account owner
+generates themselves. No Cloud Console project, no consent screen, no
+`client_secret.json`, no extra Python dependencies (just the standard
+library's `imaplib`/`email`).
+
+1. On the demo/forwarding Gmail (or Google Workspace) account: turn on
+   **2-Step Verification** if it isn't already (Google Account → Security),
+   then generate an App Password at
+   [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
+   (pick "Mail" / "Other (custom name)" → e.g. "HARO agent"). Copy the
+   16-character password shown once - this is what gets shared with this app,
+   **never the real account password or a 2FA code**.
+   - Note for Workspace/institutional accounts: an org admin can also disable
+     App Passwords org-wide (Admin Console → Security → Less secure apps /
+     App Passwords). If the option isn't visible under Security, that's why -
+     fall back to the OAuth path above instead, which Workspace admins
+     restrict separately (and may also block, but it's worth trying if this
+     is blocked).
+2. **Railway env vars**:
+
+   | Variable | Value |
+   |---|---|
+   | `GMAIL_POLL_ENABLED` | `true` |
+   | `GMAIL_POLL_INTERVAL_HOURS` | `3` |
+   | `GMAIL_POLL_SOURCE` | `gmail_imap` |
+   | `GMAIL_IMAP_USER` | the full demo Gmail/Workspace address |
+   | `GMAIL_IMAP_APP_PASSWORD` | the 16-character App Password from step 1 |
+   | `GMAIL_IMAP_LABEL` | `` (empty - selects `INBOX`; set to a Gmail label name to filter to that label/folder instead) |
+
+3. Redeploy. The same background poller and pipeline run as the OAuth path,
+   just with `source="gmail_imap"` - confirm via `/state` or Railway logs
+   exactly as in step 5 above.
+
+Equivalent one-off CLI run for testing before wiring up Railway:
+`GMAIL_IMAP_USER=... GMAIL_IMAP_APP_PASSWORD=... python -m haro_agent.cli run --source gmail_imap --llm claude --notify slack`.
+
 ## Configuring expert profiles
 
 Edit `config/profiles.example.yaml` (or copy it to `config/profiles.yaml` and point
