@@ -15,6 +15,7 @@ import markdown as md
 from flask import Flask, make_response, redirect, request, url_for
 
 from .config import load_profiles
+from .gmail_poll import start_background_poller
 from .inbound import InboundPayloadError, parse_cloudmailin_payload
 from .mailparser_inbound import MailparserPayloadError, parse_mailparser_payload
 from .postmark_inbound import PostmarkPayloadError, parse_postmark_payload
@@ -97,6 +98,26 @@ def _basic_auth_ok(user_env: str, pass_env: str) -> bool:
 
 def create_app() -> Flask:
     app = Flask(__name__)
+
+    def _gmail_poll_config() -> PipelineConfig:
+        # lookback_hours is deliberately >= 2x the poll interval so a missed or
+        # delayed tick still re-covers the gap next time - harmless overlap,
+        # since run_pipeline/StateStore is idempotent per Gmail message id.
+        interval_hours = float(os.environ.get("GMAIL_POLL_INTERVAL_HOURS", "3"))
+        return PipelineConfig(
+            source="gmail",
+            profiles_path=DEFAULT_PROFILES_PATH,
+            settings_path=DEFAULT_SETTINGS_PATH,
+            state_dir=DEFAULT_STATE_DIR,
+            reports_dir=DEFAULT_REPORTS_DIR,
+            lookback_hours=max(6, int(interval_hours * 2)),
+            llm_mode=os.environ.get("LLM_MODE", "mock"),
+            model=DEFAULT_LLM_MODEL,
+            notify_mode=os.environ.get("NOTIFY_MODE", "none"),
+            slack_webhook_url=os.environ.get("SLACK_WEBHOOK_URL"),
+        )
+
+    start_background_poller(_gmail_poll_config)
 
     @app.before_request
     def _require_dashboard_auth():

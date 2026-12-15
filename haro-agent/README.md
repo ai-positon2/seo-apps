@@ -275,6 +275,57 @@ wire up Windows Task Scheduler (or cron/whatever runs this) to call
 cadence. A manual run is just running the same command on demand. This is an
 alternative to the CloudMailin/Railway push setup above, not required alongside it.
 
+### Production: the same polling path, deployed (demo Gmail account, no mail-parsing SaaS at all)
+
+The push-webhook providers above (CloudMailin, Mailparser.io, Zapier, Postmark) all
+put a third-party mail-parsing SaaS in the delivery path, which has twice gone dark
+silently (Mailparser's trial quota, then Zapier's free-plan task limit) with nothing
+in our own logs to explain it. `gmail_poll.py` removes that dependency entirely: a
+dedicated demo Gmail account receives the forwarded HARO digests directly, and the
+deployed app itself reads that inbox straight from the Gmail API (read-only OAuth,
+`mailbox/gmail.py`) on a background timer - no middleman that can quietly pause.
+
+1. **Create a plain Gmail account** dedicated to this (e.g.
+   `haro-agent-position2@gmail.com`). On the real subscriber's inbox, point the
+   existing `from:(helpareporter.com)` filter's **Forward it to** at this new
+   address instead of a third-party parsing service.
+2. **Google Cloud Console** (signed in as the new demo account): create a project →
+   enable the **Gmail API** (APIs & Services → Library) → **OAuth consent screen**
+   (External, add the demo address itself as a test user, "Testing" status is fine,
+   no verification needed) → **Credentials → Create Credentials → OAuth client ID**,
+   type **Desktop app** → download the client secret JSON.
+3. **One-time local consent**: run the OAuth flow once from a machine with a real
+   browser (`GmailMailbox()` / `InstalledAppFlow.run_local_server()`), signed in as
+   the demo account, to produce a `gmail_token.json` containing a refresh token.
+   This step needs a human in a browser exactly once; after that, token refresh is
+   automatic and headless.
+4. **Railway env vars** (in addition to the ones in the CloudMailin section above):
+
+   | Variable | Value |
+   |---|---|
+   | `GMAIL_POLL_ENABLED` | `true` |
+   | `GMAIL_POLL_INTERVAL_HOURS` | `3` (matches the spec's polling cadence) |
+   | `GMAIL_LABEL` | `` (empty - this inbox receives nothing but forwarded HARO mail, so there's no label to filter by) |
+   | `GOOGLE_OAUTH_CLIENT_SECRET_FILE` | `/data/gmail_client_secret.json` (a path on the persistent volume) |
+   | `GMAIL_TOKEN_FILE` | `/data/gmail_token.json` (same volume) |
+   | `GOOGLE_OAUTH_CLIENT_SECRET_JSON` | the full contents of the downloaded client secret JSON (one-time bootstrap - see below) |
+   | `GMAIL_TOKEN_JSON` | the full contents of `gmail_token.json` from step 3 (one-time bootstrap) |
+
+   `gmail_poll.py` writes the `_JSON` env vars' contents to the `_FILE` paths on the
+   volume on first boot only, and never overwrites a file already there - so the
+   token Gmail refreshes in place on disk stays authoritative across every redeploy
+   after that, and the one-time bootstrap env vars can be left set harmlessly or
+   removed once confirmed working.
+5. Redeploy. The background poller (a daemon thread in the single gunicorn worker -
+   see the Procfile, no `--workers` flag) runs `run_pipeline(source="gmail")` every
+   `GMAIL_POLL_INTERVAL_HOURS`, reusing the exact same identify → parse → filter →
+   score → draft → notify pipeline as every other ingestion path. Confirm it's
+   working via the `/state` page (digests show up there) or Railway's logs
+   (`[gmail-poll] run complete: ...` lines).
+6. Once confirmed, disable/pause whichever third-party mail provider was in use
+   before (Zapier, Postmark, etc.) - harmless if left on due to idempotency, but
+   no longer needed and no longer billed.
+
 ## Configuring expert profiles
 
 Edit `config/profiles.example.yaml` (or copy it to `config/profiles.yaml` and point

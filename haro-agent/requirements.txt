@@ -11,10 +11,11 @@ markdown>=3.6
 # `python -m haro_agent.cli serve` instead.
 gunicorn>=22.0.0
 
-# Optional, only needed for the production Gmail mailbox adapter (mailbox/gmail.py).
-# Not required for local testing with the "local" mailbox source.
-# google-api-python-client>=2.140.0
-# google-auth-httplib2>=0.2.0
-# google-auth-oauthlib>=1.2.0
+# Needed for the production Gmail mailbox adapter (mailbox/gmail.py) and the
+# background poller (gmail_poll.py) - the demo-Gmail-account polling path that
+# replaced CloudMailin/Mailparser/Zapier/Postmark push-webhook ingestion.
+google-api-python-client>=2.140.0
+google-auth-httplib2>=0.2.0
+google-auth-oauthlib>=1.2.0
 
 pytest>=8.0.0
